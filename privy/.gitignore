@@ -1,0 +1,9 @@
+# secrets: P-256 keys, Privy app secret, API keys
+*.pem
+*.env
+.env
+secrets/
+audit.jsonl
+__pycache__/
+*.pyc
+.venv/

@@ -1,0 +1,19 @@
+{
+  "name": "safetocall-recipe-pimlico-webhook",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pimlico sponsorship policy webhook: sponsor false when SafeToCall answers stop (or caution, or no answer) for a contract the UserOperation calls. Runs on your server; the Pimlico apiKey in the payload never leaves it. Read-only check, not an audit.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}

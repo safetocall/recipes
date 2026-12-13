@@ -1,0 +1,19 @@
+{
+  "name": "safetocall-recipe-alchemy-gas-manager",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alchemy Gas Manager Custom Rules webhook: deny gas sponsorship when SafeToCall answers stop (or caution, or no answer) for a contract the UserOperation calls. Read-only check, not an audit.",
+  "license": "MIT",
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "start": "node src/server.ts",
+    "test": "node --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json"
+  },
+  "devDependencies": {
+    "@types/node": "^22.18.0",
+    "typescript": "^5.9.3"
+  }
+}
