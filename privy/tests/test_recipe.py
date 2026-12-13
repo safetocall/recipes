@@ -178,6 +178,18 @@ def approve_data(amount):
     return "0x095ea7b3" + "0" * 24 + SPENDER[2:] + format(amount, "064x")
 
 
+def ur_swap_data():
+    """A Universal Router swap: execute(bytes commands, bytes[] inputs, uint256 deadline) with one command,
+    V3_SWAP_EXACT_IN (0x00), input abi.encode(recipient, amountIn, amountOutMin, path, payerIsUser). The gate
+    rules read the command list (gate/0.4): a swap command is oneshot."""
+    w = lambda n: format(n, "064x")  # noqa: E731
+    path = "33" * 20 + "0001f4" + "88" * 20                     # tokenIn, fee 500, tokenOut (43 bytes)
+    swap = "0" * 24 + "55" * 20 + w(10 ** 6) + w(1) + w(5 * 32) + w(1) + w(len(path) // 2) + path.ljust(128, "0")
+    commands = w(1) + "00".ljust(64, "0")
+    inputs = w(1) + w(32) + w(len(swap) // 2) + swap
+    return "0x3593564c" + w(96) + w(96 + len(commands) // 2) + w(2 ** 40) + commands + inputs
+
+
 class GateRules(unittest.TestCase):
     """The caution decision with the gate rules: oneshot vs exposure, read from the calldata."""
 
@@ -190,17 +202,19 @@ class GateRules(unittest.TestCase):
 
     def test_vendored_rules(self):
         import safetocall_gate
-        self.assertEqual(safetocall_gate.GATE_VERSION, "gate/0.2")
+        self.assertEqual(safetocall_gate.GATE_VERSION, "gate/0.4")
         self.assertEqual(safetocall_gate.ACTION_HINTS, ("oneshot", "exposure"))
 
     def test_oneshot_standing_fact_signs(self):
-        for data in ("0x", "0xa9059cbb" + "0" * 24 + "77" * 20 + format(5, "064x"), "0x3593564c" + "00" * 64):
+        for data in ("0x", "0xa9059cbb" + "0" * 24 + "77" * 20 + format(5, "064x"), ur_swap_data()):
             d = self.decide(STANDING, data)
             self.assertTrue(d.sign, (data[:10], d.reason))
             r = send_record(d, privy_request({"to": TARGET, "chain_id": 8453, "data": data}))
             self.assertEqual((r["situation"], r["rule"], r["action"]), ("caution", "gate=pass (oneshot)", "send"))
             self.assertEqual(r["gate"][0]["action_hint"], "oneshot")
             self.assertEqual(decision_record(d)["gate"][0]["action"], "pass")
+        self.assertIn("1 Universal Router command(s) read", guard.gate_action_of(
+            {"to": TARGET, "chain_id": 8453, "data": ur_swap_data()}, GuardPolicy(api_key=TEST_KEY))["why"])
 
     def test_exposure_unlimited_approve_refused(self):
         d = self.decide(STANDING, approve_data(2 ** 256 - 1))

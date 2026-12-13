@@ -8,20 +8,25 @@
  *          gate relies on (ask a human or wait)
  *   pass   none of these; the standing facts the answer lists (for example "a single key can upgrade") are in `info`
  *
- * Port of safetocall.gate (Python package `safetocall`; the same file runs on the server), version gate/0.2.
+ * Port of safetocall.gate (Python package `safetocall`; the same file runs on the server), version gate/0.4.
  * The rule tables below are GENERATED from that Python module: do not edit them by hand. A signal no rule knows
  * holds (fail closed). Works on the full answer and on a text-only answer; a condensed free answer (signal count
  * only) holds unless it carries the server's own `gate` (asked with mode=gate).
  *
- * Action hint (`actionHint`): "oneshot" (default: swap, plain call, x402 payment, transfer, an approval of at most what
- * this transaction needs; the funds are exposed for seconds) or "exposure" (an approval above the need or unlimited,
+ * Action hint (`actionHint`): "oneshot" (swap, plain call, x402 payment, transfer, an approval of at most what this
+ * transaction needs; the funds are exposed for seconds) or "exposure" (an approval above the need or unlimited,
  * setApprovalForAll, Permit2 approve, a deposit / supply / mint into a vault or pool, a delegation; the funds stay
  * reachable for days). With "exposure" an upgrade or admin authority that ends in a single key or a 1-of-N multisig,
- * or that could not be identified, also holds. `inferAction(calldata, {need})` and `inferActionTyped(typedData,
- * {need})` read the hint from what is about to be sent or signed; anything not readable counts as exposure.
+ * or that could not be identified, also holds. An action that is not stated counts as "exposure" (the default).
+ * `inferAction(calldata, {need, to, chainId})` and `inferActionTyped(typedData, {need})` read the hint from what is
+ * about to be sent or signed. The calls inside a known batch (Multicall3, Safe MultiSend / execTransaction,
+ * smart-account execute / executeBatch, ERC-7579 execute, multicall(bytes[]), the Universal Router's command list) are
+ * read one by one: one exposure call makes the batch exposure. A delegatecall is read only when it goes to the chain's
+ * official Safe MultiSend; any other delegatecall, a router command not read, and anything not readable, counts as
+ * exposure. `readCalls(...)` lists the calls inside a batch so that a send wrapper can check them like `to`.
  */
 
-export const GATE_VERSION = "gate/0.2";
+export const GATE_VERSION = "gate/0.4";
 export type GateAction = "pass" | "hold" | "block";
 export type GateCategory = "TRAP" | "CHANGE" | "STATIC" | "UNKNOWN-COVERAGE" | "SERVER";
 
@@ -57,7 +62,8 @@ export interface GateOptions {
   switchPowers?: string[];
   /** "hold" (default) or "info": a buy/sell test that did not run (no pool found) on a token that is not established. */
   tradeNotRun?: "hold" | "info";
-  /** "oneshot" (default) or "exposure"; any other value counts as "exposure". See inferAction. */
+  /** "exposure" (default: an action that is not stated) or "oneshot"; any other value counts as "exposure". See
+   * inferAction. */
   actionHint?: ActionHint;
 }
 
@@ -224,7 +230,7 @@ function material(item: GateItem, ans: Obj, est: boolean, tradeNotRun: string, e
 export function evaluateGate(answer: unknown, opts: GateOptions = {}): GateResult {
   const switchPowers = opts.switchPowers ?? TRADING_SWITCH_POWERS;
   const tradeNotRun = opts.tradeNotRun ?? "hold";
-  const hint: ActionHint = opts.actionHint === undefined ? "oneshot" : ACTION_HINTS.includes(opts.actionHint) ? opts.actionHint : "exposure";
+  const hint: ActionHint = opts.actionHint !== undefined && ACTION_HINTS.includes(opts.actionHint) ? opts.actionHint : "exposure";
   const exposure = hint === "exposure";
   const out: GateResult = {
     mode: "gate",
@@ -378,9 +384,28 @@ export interface InferOptions {
   /** The token amount this transaction needs (for an approval: what the next swap or payment spends). An approval of
    * at most this amount (or of 0) counts as oneshot; without it any other approval counts as exposure. */
   need?: bigint | number | null;
+  /** The transaction's destination: the target of calls a batch makes to its own contract (multicall). */
+  to?: string | null;
+  /** The chain: a delegatecall to this chain's official Safe MultiSend is read like any batch. */
+  chainId?: number | null;
+}
+/** One call inside a batch (readCalls). `to` is null when the reader cannot know it (the Permit2 call a Universal
+ * Router makes); the approval roles are still in `data`. */
+export interface InnerCall {
+  to: string | null;
+  data: string;
+  action_hint: ActionHint;
+  call: string | null;
+}
+export interface CallReading {
+  batch: boolean;
+  /** false: the batch could not be read (nested too deep, too many calls, bytes that do not decode). */
+  complete: boolean;
+  why: string;
+  calls: InnerCall[];
 }
 
-type CallSpec = [string, "amount" | "flag" | "always", number, "approval" | "deposit" | "delegation"];
+type CallSpec = [string, "amount" | "flag" | "always" | "details", number, "approval" | "deposit" | "delegation"];
 // ---- GENERATED from gatemode._EXPOSURE_CALLS (selector -> call, rule, word index, kind)
 const EXPOSURE_CALLS: Record<string, CallSpec> = {
   "095ea7b3": ["approve", "amount", 1, "approval"],
@@ -390,7 +415,7 @@ const EXPOSURE_CALLS: Record<string, CallSpec> = {
   "a22cb465": ["setApprovalForAll", "flag", 1, "approval"],
   "87517c45": ["Permit2 approve", "amount", 2, "approval"],
   "2b67b570": ["Permit2 permit (single)", "amount", 2, "approval"],
-  "2a2d80d1": ["Permit2 permit (batch)", "always", 0, "approval"],
+  "2a2d80d1": ["Permit2 permit (batch)", "details", 0, "approval"],
   "c04a8a10": ["approveDelegation", "amount", 1, "approval"],
   "eecea000": ["setAuthorization", "flag", 1, "approval"],
   "5c19a95c": ["delegate", "always", 0, "delegation"],
@@ -420,6 +445,7 @@ const STAYS: Record<string, string> = {"approval": "the approval stays after thi
 const UNLIMITED = (1n << 160n) - 1n;
 const HEX = /^0[xX](?:[0-9a-fA-F]{2})*$/;
 const UINT_TEXT = /^(?:0[xX][0-9a-fA-F]+|[0-9]+)$/;
+const ADDRESS = /^0[xX][0-9a-fA-F]{40}$/;
 
 const mkHint = (action_hint: ActionHint, call: string | null, why: string): ActionInference => ({ action_hint, call, why });
 
@@ -437,23 +463,458 @@ function byAmount(call: string, amount: bigint, need: bigint | null): ActionInfe
   return mkHint("exposure", call, `${size} is above the ${need} this transaction needs`);
 }
 
-/** Calldata of one transaction -> {action_hint, call, why}. Calldata that is not 0x hex, or a listed call too short to
- * read, counts as exposure. A call not in the list (swap, transfer, payment, plain call) is oneshot. Never throws. */
-export function inferAction(data: unknown, opts: InferOptions = {}): ActionInference {
-  const need = needOf(opts.need);
-  if (data === null || data === undefined || data === "" || data === "0x" || data === "0X") return mkHint("oneshot", null, "no calldata (plain transfer)");
-  if (typeof data !== "string" || !HEX.test(data)) return mkHint("exposure", null, "calldata is not 0x hex: counted as long exposure");
-  const h = data.slice(2).toLowerCase();
+type BatchLayout = "tuples" | "bytes_list" | "addr_list" | "call" | "multisend" | "erc7579" | "prefix" | "ur";
+type BatchSpec = [string, BatchLayout, number, number];
+// ---- GENERATED from gatemode._BATCH_CALLS (selector -> name, layout, a, b); the layouts are described there
+const BATCH_CALLS: Record<string, BatchSpec> = {
+  "252dba42": ["Multicall3 aggregate", "tuples", 0, 1],
+  "c3077fa9": ["Multicall3 blockAndAggregate", "tuples", 0, 1],
+  "bce38bd7": ["Multicall3 tryAggregate", "tuples", 1, 1],
+  "399542e9": ["Multicall3 tryBlockAndAggregate", "tuples", 1, 1],
+  "82ad56cb": ["Multicall3 aggregate3", "tuples", 0, 2],
+  "174dea71": ["Multicall3 aggregate3Value", "tuples", 0, 3],
+  "8d80ff0a": ["Safe multiSend", "multisend", 0, 0],
+  "6a761202": ["Safe execTransaction", "call", 2, 3],
+  "b61d27f6": ["account execute", "call", 2, -1],
+  "51945447": ["account execute (operation)", "call", 2, 3],
+  "7bb37428": ["Safe 4337 module executeUserOp", "call", 2, 3],
+  "541d63c8": ["Safe 4337 module executeUserOpWithErrorString", "call", 2, 3],
+  "18dfb3c7": ["account executeBatch", "addr_list", 1, 0],
+  "47e1da2a": ["account executeBatch", "addr_list", 2, 0],
+  "34fcd5be": ["account executeBatch", "tuples", 0, 2],
+  "e9ae5c53": ["ERC-7579 execute", "erc7579", 0, 0],
+  "8dd7712f": ["executeUserOp", "prefix", 0, 0],
+  "ac9650d8": ["multicall", "bytes_list", 0, 0],
+  "5ae401dc": ["multicall (deadline)", "bytes_list", 1, 0],
+  "1f0464d1": ["multicall (block hash)", "bytes_list", 1, 0],
+  "3593564c": ["Universal Router execute", "ur", 0, 0],
+  "24856bc3": ["Universal Router execute", "ur", 0, 0],
+};
+const MAX_DEPTH = 4;
+const MAX_CALLS = 64;
+// ---- GENERATED from gatemode._UR_ONESHOT / _UR_PERMIT (Universal Router command types; sources listed there)
+const UR_ONESHOT: Record<number, string> = {"0": "V3_SWAP_EXACT_IN", "1": "V3_SWAP_EXACT_OUT", "2": "PERMIT2_TRANSFER_FROM", "4": "SWEEP", "5": "TRANSFER", "6": "PAY_PORTION", "7": "PAY_PORTION_FULL_PRECISION", "8": "V2_SWAP_EXACT_IN", "9": "V2_SWAP_EXACT_OUT", "11": "WRAP_ETH", "12": "UNWRAP_WETH", "13": "PERMIT2_TRANSFER_FROM_BATCH", "14": "BALANCE_CHECK_ERC20", "16": "V4_SWAP"};
+const UR_PERMIT: Record<number, string> = {"3": "2a2d80d1", "10": "2b67b570"};
+// ---- GENERATED from gatemode._SAFE_MULTISEND / _SAFE_MULTISEND_CHAINS (safe-global/safe-deployments @ 1f94f2ca2d33)
+const SAFE_MULTISEND: readonly string[] = [
+  "0x8d29be29923b68abfdd21e541b9374737b49cdad",
+  "0xa238cbeb142c10ef7ad8442c6d1f9e89e07e7761",
+  "0x998739bfdaadde7c933b942a68053933098f9eda",
+  "0x0dfcccb95225ffb03c6fbb2559b530c2b7c8a912",
+  "0x40a2accbd92bca938b02010e17a5b8929b49130d",
+  "0xa1dabef33b3b82c7814b6d82a79e50f4ac44102b",
+  "0xf220d3b4dfb23c4ade8c88e526c1353abacbc38f",
+  "0x38869bf66a61cf6bdb996a6ae40d5853fd43b526",
+  "0x309d0b190fecca8e1d5d8309a16f7e3cb133e885",
+  "0x9641d764fc13c8b624c04430c7356c1c7c8102e2",
+  "0x0408ef011960d02349d50286d20531229bcef773",
+  "0x218543288004cd07832472d464648173c77d7eb7",
+  "0xa83c336b20401af773b6219ba5027174338d1836",
+];
+const SAFE_MULTISEND_CHAINS: ReadonlyArray<readonly [readonly number[], readonly number[]]> = [
+  [[7, 9], [98, 150, 151, 173, 181, 228, 263, 530, 841, 842, 938, 964, 970, 995, 1125, 1301, 1811, 2000, 2424, 2442, 2522, 3068, 3111, 3501, 4061, 4062, 4162, 4488, 4801, 5611, 5851, 6321, 6322, 6342, 6688, 6942, 7171, 7200, 7208, 7336, 7337, 7771, 8408, 8765, 8801, 8844, 9700, 10888, 11501, 11503, 14601, 18880, 26888, 33111, 36888, 42421, 43419, 49321, 50312, 53302, 55244, 59902, 66665, 72080, 90001, 91342, 97476, 97477, 98864, 98865, 98866, 98867, 98985, 105105, 205205, 210425, 325000, 381931, 444444, 511111, 743111, 763375, 839999, 984122, 1501869, 2206132, 2632500, 3441006, 9999999, 13863860, 20250407, 52164803, 65100004, 253368190, 994873017, 1417429182, 1570754601, 1660990954, 1952959480, 2030232745, 30143370385, 123420000220]],
+  [[1, 2, 4, 5, 7, 9, 11, 12], [10, 50, 56, 81, 130, 137, 143, 146, 196, 204, 480, 677, 919, 988, 999, 1001, 1315, 1328, 1480, 1514, 1672, 1874, 1875, 1924, 2201, 2221, 2222, 2391, 2818, 3338, 4217, 4221, 4326, 4441, 4663, 5000, 5003, 5042, 5115, 5887, 6497, 6498, 7001, 8150, 8217, 8453, 9745, 9746, 10081, 10143, 11011, 13473, 13505, 16661, 20994, 23294, 23295, 25363, 28882, 33002, 36900, 42161, 42220, 42431, 43111, 43114, 46630, 48898, 57073, 59141, 59144, 80069, 80094, 81224, 84532, 99901, 127823, 167013, 222888, 534352, 560048, 656476, 747474, 808813, 936485, 5042002, 6281971, 11142220, 11155111, 42424242, 999999999, 1313161554]],
+  [[1, 4], [3, 11, 12, 96, 123, 274, 291, 295, 296, 321, 322, 418, 424, 698, 943, 1008, 1115, 1116, 1807, 1890, 1891, 1984, 1998, 2001, 2002, 2008, 2019, 2020, 2021, 2331, 3737, 4078, 4460, 4509, 4918, 4919, 5165, 6880, 7070, 7341, 8329, 9070, 10200, 10849, 11111, 11417, 11437, 11820, 11891, 12324, 12325, 12357, 12553, 18231, 22776, 28979, 31612, 32323, 33401, 42170, 45000, 47805, 52924, 53456, 53457, 58008, 80084, 83291, 97435, 167008, 200101, 200202, 328527, 333999, 421611, 421613, 622277, 660279, 668668, 764984, 978657, 1000101, 161221135, 222000222, 328527624, 333000333, 888888888, 11297108099, 11297108109, 920637907288165]],
+  [[1, 2, 4, 5, 7, 9], [25, 44, 46, 51, 239, 250, 252, 288, 336, 360, 592, 690, 870, 1101, 1135, 1516, 1625, 1740, 1750, 1923, 1946, 2039, 2187, 2192, 2810, 2910, 3637, 5330, 5464, 5888, 6900, 6911, 7000, 7560, 7897, 8008, 8700, 9001, 13371, 13746, 17000, 17069, 34443, 41455, 42793, 43113, 48899, 48900, 59140, 60808, 80085, 81457, 88882, 88888, 99999, 127001, 128123, 167000, 167009, 490000, 534351, 657468, 688689, 695569, 713715, 5064014, 6038361, 7777777, 13374202, 94204209, 111557560, 123420111, 168587773, 531050204, 666666666, 88153591557]],
+  [[1, 4, 7, 9], [30, 39, 40, 41, 71, 97, 114, 122, 133, 169, 177, 466, 478, 1030, 1114, 1284, 1424, 1729, 1868, 2787, 3776, 3946, 4002, 4337, 4661, 6001, 9369, 11235, 13337, 18233, 31611, 35441, 35443, 44787, 57054, 80001, 80002, 111188, 175188, 200810, 200901, 278701, 421614, 555666, 12227332, 476462898, 1313161555, 1511670449]],
+  [[2, 5, 7, 9], [16, 19, 61, 106, 155, 185, 255, 314, 747, 1111, 1337, 1442, 1663, 2358, 2390, 3636, 4157, 4158, 4653, 5124, 6398, 8192, 8194, 9728, 10242, 10243, 24101, 28802, 32769, 32770, 33101, 33139, 41923, 54211, 56288, 57000, 84531, 688688, 6985385, 7080969, 7225878, 11155420, 21000000, 245022934]],
+  [[2, 5], [18, 28, 57, 69, 82, 108, 109, 111, 148, 179, 195, 420, 570, 588, 595, 599, 686, 787, 1230, 1231, 1294, 1559, 4689, 5001, 6102, 7332, 7700, 8333, 8822, 10000, 10001, 17172, 25327, 30303, 43288, 71401, 71402, 98875, 103454, 534353, 853211, 245022926]],
+  [[7, 9, 11, 12], [153, 756, 757, 1995, 5031, 7979, 13441, 32380, 49088, 88811, 88817, 181228, 190415, 369369, 1440000, 1449000]],
+  [[1, 4, 7, 9, 11, 12], [14, 31, 1285, 1287, 1329, 1439, 1776, 2345, 4153, 4202, 47763, 11155931, 3735928814]],
+  [[2, 5, 7, 9, 11, 12], [63, 338, 545, 1112, 14800, 102030, 314159, 763373, 1666600000, 1666700000]],
+  [[1, 2, 4, 5], [43, 83, 648, 1088, 1513, 5700, 9000]],
+  [[3, 6], [280, 282, 388, 37111, 61166, 810180, 4457845]],
+  [[11, 12], [714, 5424, 9302, 38833, 613419, 843843]],
+  [[0, 1, 4], [4, 42, 246, 73799]],
+  [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10], [300, 2741, 11124]],
+  [[0, 1, 2, 4, 5, 7, 9, 11, 12], [1, 100]],
+  [[0, 1, 4, 7, 9], [5, 369]],
+  [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], [232, 324]],
+  [[1, 4, 11, 12], [9069, 37714555429]],
+  [[3, 6, 8, 10], [50104, 531050104]],
+  [[0, 7, 9], [88]],
+  [[1, 2, 3, 4, 5, 6, 7, 9], [240]],
+  [[1, 3, 4, 6, 7, 9], [543210]],
+];
+const MULTISEND_ON = new Map<number, ReadonlySet<string>>();
+for (const [idx, chains] of SAFE_MULTISEND_CHAINS) {
+  const set = new Set(idx.map((i) => SAFE_MULTISEND[i]));
+  for (const c of chains) MULTISEND_ON.set(c, set);
+}
+
+/** The 32-byte word at byte position pos of hex p, or null past the end. */
+function wordAt(p: string, pos: number): bigint | null {
+  const t = p.slice(2 * pos, 2 * pos + 64);
+  return t.length === 64 ? BigInt(`0x${t}`) : null;
+}
+
+/** The offset word at pos, relative to rel -> an absolute position inside p, or null when it points outside. */
+function offAt(p: string, pos: number, rel: number): number | null {
+  const v = wordAt(p, pos);
+  if (v === null || BigInt(rel) + v > BigInt(Math.floor(p.length / 2))) return null;
+  return rel + Number(v);
+}
+
+/** The address word at pos -> 0x + 40 hex (lower case), or null when missing or not an address. */
+function addrAt(p: string, pos: number): string | null {
+  const t = p.slice(2 * pos, 2 * pos + 64);
+  if (t.length !== 64 || t.slice(0, 24) !== "0".repeat(24)) return null;
+  return `0x${t.slice(24)}`;
+}
+
+/** ABI bytes whose length word is at pos -> its hex, or null when it does not fit. */
+function dynBytes(p: string, pos: number | null): string | null {
+  if (pos === null) return null;
+  const n = wordAt(p, pos);
+  if (n === null || BigInt(pos) + 32n + n > BigInt(Math.floor(p.length / 2))) return null;
+  return p.slice(2 * (pos + 32), 2 * (pos + 32 + Number(n)));
+}
+
+/** A dynamic array of dynamic items whose length word is at pos -> the items' positions (null: unreadable or longer
+ * than MAX_CALLS). */
+function listAt(p: string, pos: number | null): number[] | null {
+  if (pos === null) return null;
+  const n = wordAt(p, pos);
+  if (n === null || n > BigInt(MAX_CALLS)) return null;
+  const base = pos + 32;
+  const out: number[] = [];
+  for (let i = 0; i < Number(n); i++) {
+    const q = offAt(p, base + 32 * i, base);
+    if (q === null) return null;
+    out.push(q);
+  }
+  return out;
+}
+
+/** A static address[] whose length word is at pos -> the addresses (null: unreadable or longer than MAX_CALLS). */
+function addrsAt(p: string, pos: number | null): string[] | null {
+  if (pos === null) return null;
+  const n = wordAt(p, pos);
+  if (n === null || n > BigInt(MAX_CALLS)) return null;
+  const out: string[] = [];
+  for (let i = 0; i < Number(n); i++) {
+    const a = addrAt(p, pos + 32 + 32 * i);
+    if (a === null) return null;
+    out.push(a);
+  }
+  return out;
+}
+
+type Inner = [string, boolean, string | null];
+
+/** One batch level: p = the arguments (hex, after the selector), selfTo = the contract they are sent to ->
+ * [inner calldata hex, delegatecall, target][], or null when not readable. */
+function unwrap(layout: BatchLayout, p: string, a: number, b: number, selfTo: string | null): Inner[] | null {
+  if (layout === "prefix") return [[p, false, selfTo]];
+  if (layout === "tuples") {
+    const items = listAt(p, offAt(p, 32 * a, 0));
+    if (items === null) return null;
+    const out: Inner[] = [];
+    for (const t of items) {
+      const to = addrAt(p, t);
+      const d = dynBytes(p, offAt(p, t + 32 * b, t));
+      if (d === null || to === null) return null;
+      out.push([d, false, to]);
+    }
+    return out;
+  }
+  if (layout === "bytes_list" || layout === "addr_list") {
+    const items = listAt(p, offAt(p, 32 * a, 0));
+    const tos = layout === "addr_list" ? addrsAt(p, offAt(p, 0, 0)) : null;
+    if (items === null || (layout === "addr_list" && (tos === null || tos.length !== items.length))) return null;
+    const out: Inner[] = [];
+    for (let i = 0; i < items.length; i++) {
+      const d = dynBytes(p, items[i]);
+      if (d === null) return null;
+      out.push([d, false, tos !== null ? tos[i] : selfTo]);
+    }
+    return out;
+  }
+  if (layout === "call") {
+    const d = dynBytes(p, offAt(p, 32 * a, 0));
+    const op = b < 0 ? 0n : wordAt(p, 32 * b);
+    const to = addrAt(p, 0);
+    if (d === null || op === null || to === null) return null;
+    return [[d, op !== 0n, to]];
+  }
+  if (layout === "multisend") {
+    const blob = dynBytes(p, offAt(p, 32 * a, 0));
+    if (blob === null) return null;
+    const out: Inner[] = [];
+    let i = 0;
+    while (i < blob.length) {
+      if (out.length >= MAX_CALLS || blob.length - i < 170) return null;
+      const op = parseInt(blob.slice(i, i + 2), 16);
+      const n = BigInt(`0x${blob.slice(i + 106, i + 170)}`);
+      const start = i + 170;
+      if (BigInt(start) + 2n * n > BigInt(blob.length)) return null;
+      const end = start + 2 * Number(n);
+      out.push([blob.slice(start, end), op !== 0, `0x${blob.slice(i + 2, i + 42)}`]);
+      i = end;
+    }
+    return out;
+  }
+  if (layout === "erc7579") {
+    if (p.length < 64) return null;
+    const blob = dynBytes(p, offAt(p, 32, 0));
+    if (blob === null) return null;
+    const callType = p.slice(0, 2);
+    if (callType === "00") return blob.length >= 104 ? [[blob.slice(104), false, `0x${blob.slice(0, 40)}`]] : null;
+    if (callType === "01") return unwrap("tuples", blob, 0, 2, selfTo);
+    if (callType === "ff") return blob.length >= 40 ? [[blob.slice(40), true, `0x${blob.slice(0, 40)}`]] : null;
+    return null;
+  }
+  return null;
+}
+
+const hex64 = (n: bigint | number) => BigInt(n).toString(16).padStart(64, "0");
+
+/** A Universal Router PERMIT2_PERMIT / PERMIT2_PERMIT_BATCH input -> the Permit2 permit(owner, ...) calldata the
+ * router sends (owner = 0: the router fills in the sender), or null when the input is not readable. */
+function permitCall(t: number, inp: string | null): string | null {
+  if (inp === null) return null;
+  const size = Math.floor(inp.length / 2);
+  if (t === 0x0a) {
+    if (size < 7 * 32) return null;
+    const off = BigInt(`0x${inp.slice(6 * 64, 7 * 64)}`);
+    if (off < 7n * 32n || off + 32n > BigInt(size)) return null;
+    return UR_PERMIT[t] + "0".repeat(64) + inp.slice(0, 6 * 64) + hex64(off + 32n) + inp.slice(7 * 64);
+  }
+  if (size < 2 * 32) return null;
+  const o0 = BigInt(`0x${inp.slice(0, 64)}`);
+  const o1 = BigInt(`0x${inp.slice(64, 128)}`);
+  if (o0 + 32n > BigInt(size) || o1 + 32n > BigInt(size)) return null;
+  return UR_PERMIT[t] + "0".repeat(64) + hex64(o0 + 32n) + hex64(o1 + 32n) + inp.slice(128);
+}
+
+type Leaf = [string, string, string | null, "call" | "delegate"];
+interface ReadState {
+  leaves: Leaf[];
+  via: [string, string, string][];
+  bad: ActionInference[];
+  ur: number | null;
+  why: string | null;
+  where: string | null;
+}
+
+/** Universal Router commands -> st (permit calls appended to leaves, unknown commands to bad). false = not readable. */
+function urRead(p: string, here: string, st: ReadState): boolean {
+  const cmds = dynBytes(p, offAt(p, 0, 0));
+  const items = listAt(p, offAt(p, 32, 0));
+  if (cmds === null || items === null || cmds.length !== 2 * items.length) {
+    st.why = "Universal Router commands not readable (commands and inputs do not match)";
+    st.where = here;
+    return false;
+  }
+  const n = items.length;
+  st.ur = (st.ur ?? 0) + n;
+  for (let i = 0; i < n; i++) {
+    const c = parseInt(cmds.slice(2 * i, 2 * i + 2), 16);
+    const t = c & 0x1f;
+    if ((c & 0x60) !== 0 || (!(t in UR_ONESHOT) && !(t in UR_PERMIT))) {
+      st.bad.push(mkHint("exposure", here, `command ${i + 1} of ${n} (0x${c.toString(16).padStart(2, "0")}) is not read (unknown, or its meaning depends on the router version): counted as long exposure`));
+      continue;
+    }
+    if (t in UR_PERMIT) {
+      const call = permitCall(t, dynBytes(p, items[i]));
+      if (call === null || st.leaves.length + st.via.length >= MAX_CALLS) {
+        st.why = `Universal Router command ${i + 1} of ${n} (0x${c.toString(16).padStart(2, "0")}) not readable`;
+        st.where = here;
+        return false;
+      }
+      st.leaves.push([call, here, null, "call"]);
+    }
+  }
+  return true;
+}
+
+/** Flattens the known batch formats in calldata hex h (no 0x), sent to selfTo, into st.leaves [calldata hex, where,
+ * target, kind]; a batch contract reached from inside the batch goes to st.via (it is a target too); structural
+ * exposure (a delegatecall that is not an official Safe MultiSend, a router command not read) goes to st.bad. -> false
+ * when a batch cannot be read, is nested too deep or holds too many calls (calls and batch contracts counted
+ * together). */
+function leaves(h: string, depth: number, where: string, selfTo: string | null, chain: number | null, st: ReadState): boolean {
+  const spec = h.length >= 8 ? BATCH_CALLS[h.slice(0, 8)] : undefined;
+  if (!spec) {
+    if (st.leaves.length + st.via.length >= MAX_CALLS) {
+      st.why = `more than ${MAX_CALLS} calls in one transaction`;
+      st.where = where || null;
+      return false;
+    }
+    st.leaves.push([h, where, selfTo, "call"]);
+    return true;
+  }
+  const [name, layout, a, b] = spec;
+  const here = where ? `${where} > ${name}` : name;
+  if (depth >= MAX_DEPTH) {
+    st.why = "batches nested too deep to read";
+    st.where = here;
+    return false;
+  }
+  if (depth > 0 && selfTo !== null) {
+    // a batch contract reached from inside the batch: a target too
+    if (st.leaves.length + st.via.length >= MAX_CALLS) {
+      st.why = `more than ${MAX_CALLS} calls in one transaction`;
+      st.where = here;
+      return false;
+    }
+    st.via.push([h, here, selfTo]);
+  }
+  if (layout === "ur") return urRead(h.slice(8), here, st);
+  const inner = unwrap(layout, h.slice(8), a, b, selfTo);
+  if (inner === null) {
+    st.why = `batch not readable (or longer than ${MAX_CALLS} calls)`;
+    st.where = here;
+    return false;
+  }
+  for (const [d, delegate, to] of inner) {
+    if (delegate) {
+      const official = chain !== null && to !== null && (MULTISEND_ON.get(chain)?.has(to) ?? false);
+      if (official && d.slice(0, 8) === "8d80ff0a") {
+        if (!leaves(d, depth + 1, here, to, chain, st)) return false;
+        continue;
+      }
+      if (st.leaves.length + st.via.length >= MAX_CALLS) {
+        st.why = `more than ${MAX_CALLS} calls in one transaction`;
+        st.where = here;
+        return false;
+      }
+      st.bad.push(mkHint("exposure", here, `a delegatecall to ${to} (not a multiSend call to an official Safe MultiSend of this chain) runs its code with the sender's own rights: counted as long exposure`));
+      st.leaves.push([d, here, to, "delegate"]);
+      continue;
+    }
+    if (!leaves(d, depth + 1, here, to, chain, st)) return false;
+  }
+  return true;
+}
+
+function ruleOf(h: string): string {
+  const spec = h.length >= 8 ? EXPOSURE_CALLS[h.slice(0, 8)] : undefined;
+  return spec ? spec[1] : "";
+}
+
+/** Permit2 permit(address owner, PermitBatch, bytes) calldata -> the amounts in PermitBatch.details, or null. */
+function details(h: string): bigint[] | null {
+  const p = h.slice(8);
+  const base = offAt(p, 32, 0);
+  const d = base !== null ? offAt(p, base, base) : null;
+  const n = d !== null ? wordAt(p, d) : null;
+  if (d === null || n === null || n === 0n || n > BigInt(MAX_CALLS)) return null;
+  const out: bigint[] = [];
+  for (let i = 0; i < Number(n); i++) {
+    const amt = wordAt(p, d + 32 + 128 * i + 32);
+    if (amt === null) return null;
+    out.push(amt);
+  }
+  return out;
+}
+
+/** How many approvals by amount the call grants (the need is per transaction: applied only when the total is 1). */
+function approvalsOf(h: string): number {
+  const r = ruleOf(h);
+  if (r === "amount") return 1;
+  if (r === "details") {
+    const d = details(h);
+    return d && d.length ? d.length : 1;
+  }
+  return 0;
+}
+
+/** One call that is not a batch (hex without 0x, lower case) -> {action_hint, call, why}. */
+function single(h: string, need: bigint | null): ActionInference {
+  if (h === "") return mkHint("oneshot", null, "no calldata (plain transfer)");
   if (h.length < 8) return mkHint("oneshot", null, "no function selector (plain transfer)");
   const spec = EXPOSURE_CALLS[h.slice(0, 8)];
   if (!spec) return mkHint("oneshot", null, "no standing approval, deposit or delegation in this call (swap, transfer, payment or plain call)");
   const [call, rule, idx, kind] = spec;
   if (rule === "always") return mkHint("exposure", call, STAYS[kind]);
+  if (rule === "details") {
+    const amounts = details(h);
+    if (amounts === null) return mkHint("exposure", call, "calldata too short to read: counted as long exposure");
+    if (amounts.length > 1) return mkHint("exposure", call, `approvals for ${amounts.length} tokens: the need is for one amount, so ${STAYS[kind]}`);
+    return byAmount(call, amounts[0], need);
+  }
   const w = h.slice(8 + idx * 64, 8 + idx * 64 + 64);
   if (w.length !== 64) return mkHint("exposure", call, "calldata too short to read: counted as long exposure");
   const val = BigInt(`0x${w}`);
   if (rule === "flag") return val === 0n ? mkHint("oneshot", call, "flag false (revokes)") : mkHint("exposure", call, STAYS[kind]);
   return byAmount(call, val, need);
+}
+
+/** A known batch: every call inside is read. -> [hint, reading]. The hint: a delegatecall that is not an official Safe
+ * MultiSend or a router command not read decides first, then the first exposure call. The need applies only when the
+ * batch holds at most one approval by amount (with several, which approval it is for is not known). */
+function batch(h: string, need: bigint | null, to: string | null, chain: number | null): [ActionInference, CallReading] {
+  const st: ReadState = { leaves: [], via: [], bad: [], ur: null, why: null, where: null };
+  if (!leaves(h, 0, "", to, chain, st)) {
+    return [
+      mkHint("exposure", st.where, `${st.why}: counted as long exposure`),
+      { batch: true, complete: false, why: `${st.why}: its calls are not checked`, calls: [] },
+    ];
+  }
+  const found = st.leaves;
+  const approvals = found.filter(([, , , kind]) => kind === "call").reduce((s, [x]) => s + approvalsOf(x), 0);
+  const use = approvals <= 1 ? need : null;
+  let first: ActionInference | null = st.bad.length ? st.bad[0] : null;
+  const calls: InnerCall[] = [];
+  for (let i = 0; i < found.length; i++) {
+    const [x, where, tgt, kind] = found[i];
+    let hint: ActionHint;
+    let path: string;
+    if (kind === "delegate") {
+      hint = "exposure";
+      path = `${where} > delegatecall`;
+    } else {
+      const r = single(x, use);
+      hint = r.action_hint;
+      path = r.call ? `${where} > ${r.call}` : where;
+      if (first === null && hint === "exposure") {
+        let why = `call ${i + 1} of ${found.length}: ${r.why}`;
+        if (need !== null && use === null && approvalsOf(x)) why += ` (the need is not applied: the batch holds ${approvals} approvals)`;
+        first = mkHint("exposure", path, why);
+      }
+    }
+    calls.push({ to: tgt, data: `0x${x}`, action_hint: hint, call: path });
+  }
+  if (first === null) {
+    const parts = found.length || st.ur === null ? [`${found.length} call(s)`] : [];
+    if (st.ur !== null) parts.push(`${st.ur} Universal Router command(s)`);
+    first = mkHint("oneshot", BATCH_CALLS[h.slice(0, 8)][0], `batch of ${parts.join(" and ")} read: none leaves a standing approval, deposit or delegation`);
+  }
+  // batch contracts inside the batch: the transaction's own hint
+  for (const [x, where, tgt] of st.via) calls.push({ to: tgt, data: `0x${x}`, action_hint: first.action_hint, call: where });
+  const via = st.via.length ? ` and ${st.via.length} batch contract(s)` : "";
+  return [first, { batch: true, complete: true, why: `${found.length} call(s)${via} read`, calls }];
+}
+
+/** -> [hex without 0x lower case, to, chain, early hint]. */
+function argsOf(data: unknown, opts: InferOptions): [string, string | null, number | null, ActionInference | null] {
+  const t = typeof opts.to === "string" && ADDRESS.test(opts.to) ? opts.to.toLowerCase() : null;
+  const c = typeof opts.chainId === "number" && Number.isSafeInteger(opts.chainId) && opts.chainId >= 0 ? opts.chainId : null;
+  if (data === null || data === undefined || data === "" || data === "0x" || data === "0X") return ["", t, c, mkHint("oneshot", null, "no calldata (plain transfer)")];
+  if (typeof data !== "string" || !HEX.test(data)) return ["", t, c, mkHint("exposure", null, "calldata is not 0x hex: counted as long exposure")];
+  return [data.slice(2).toLowerCase(), t, c, null];
+}
+
+/** Calldata of one transaction -> {action_hint, call, why}. The calls inside a known batch are read one by one (one
+ * exposure call = exposure); `to` and `chainId` let the reader follow calls to the same contract and a delegatecall to
+ * the chain's official Safe MultiSend; any other delegatecall, a router command not read, a batch that cannot be read,
+ * calldata that is not 0x hex, or a listed call too short to read, counts as exposure. A call not in either list
+ * (swap, transfer, payment, plain call) is oneshot. Never throws. */
+export function inferAction(data: unknown, opts: InferOptions = {}): ActionInference {
+  const [h, t, c, early] = argsOf(data, opts);
+  if (early) return early;
+  const need = needOf(opts.need);
+  if (h.length >= 8 && BATCH_CALLS[h.slice(0, 8)]) return batch(h, need, t, c)[0];
+  return single(h, need);
+}
+
+/** The calls inside a batch, for a send wrapper to check like the transaction's own `to`. Not a batch: batch false,
+ * calls []. complete false: the batch could not be read, so its calls cannot be checked. Never throws. */
+export function readCalls(data: unknown, opts: InferOptions = {}): CallReading {
+  const [h, t, c, early] = argsOf(data, opts);
+  if (!early && h.length >= 8 && BATCH_CALLS[h.slice(0, 8)]) return batch(h, needOf(opts.need), t, c)[1];
+  return { batch: false, complete: true, why: "not a batch", calls: [] };
 }
 
 function uintOf(x: unknown): bigint | null {

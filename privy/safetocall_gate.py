@@ -25,13 +25,19 @@ Each verdict signal is sorted into one category (CODES.md has the full table):
 Action hint (how long the funds stay reachable after the transaction; MEASURED.md s.7):
 
     oneshot   a swap, a plain call, an x402 payment, a transfer, an approval of at most what this transaction needs:
-              the funds are exposed for seconds. The rules above, unchanged. Default.
+              the funds are exposed for seconds. The rules above, unchanged.
     exposure  an approval above the need or unlimited, setApprovalForAll, Permit2 approve, a deposit / supply / mint
               into a vault or pool, a delegation: the funds stay reachable for days. Also a hold: an upgrade or admin
               authority that ends in a single key or a 1-of-N multisig, or one that could not be identified.
+              DEFAULT: an action that is not stated counts as exposure (unknown -> the stricter side).
 
-infer_action(calldata, need=...) and infer_action_typed(typed_data, need=...) read the hint from what is about to be
-sent or signed. Anything not readable counts as exposure (holds more, never less). The hint never relaxes a oneshot rule.
+infer_action(calldata, need=, to=, chain_id=) and infer_action_typed(typed_data, need=) read the hint from what is
+about to be sent or signed. The calls inside a known batch (Multicall3, Safe MultiSend / execTransaction, smart-account
+execute / executeBatch, ERC-7579 execute, multicall(bytes[]), the Universal Router's command list) are read one by one:
+one exposure call makes the batch exposure. A delegatecall is read only when it goes to the chain's official Safe
+MultiSend; any other delegatecall, a router command not read, and anything not readable, counts as exposure (holds
+more, never less). read_calls(...) lists the calls inside a batch so that a send wrapper can check their targets and
+spenders like the transaction's own `to`. The hint never relaxes a oneshot rule.
 
 Invariants (tested): stop -> block; no_flags_found -> pass; the gate never passes a caution answer that carries a
 TRAP, CHANGE or material UNKNOWN-COVERAGE signal; an unrecognised signal holds (fail closed); a malformed or partial
@@ -46,7 +52,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-GATE_VERSION = "gate/0.2"
+GATE_VERSION = "gate/0.4"
 TRAP, CHANGE, STATIC, UNKNOWN = "TRAP", "CHANGE", "STATIC", "UNKNOWN-COVERAGE"
 # which check an UNKNOWN-COVERAGE code belongs to (decides materiality)
 SCOPE_CHANGE, SCOPE_TRADE, SCOPE_POWER, SCOPE_ALL = "change", "trade", "power", "all"
@@ -219,14 +225,15 @@ def _material(item: dict, ans: dict, est: bool, trade_not_run: str = "hold", exp
 
 
 def evaluate(ans: Any, *, switch_powers: frozenset = TRADING_SWITCH_POWERS, trade_not_run: str = "hold",
-             action_hint: str = ONESHOT) -> dict:
+             action_hint: str = EXPOSURE) -> dict:
     """-> the `gate` block for one public SafeToCall answer (full or text-only). Never raises on a bad answer.
 
     switch_powers  owner powers that count as a sell-block switch on a token that is not large + established
                    (default {"trading"}: the smallest set that keeps every labelled honeypot held, MEASURED.md s.5)
     trade_not_run  "hold" (default) or "info": what a buy/sell test that did not run (no pool found) does on a token
                    that is not large + established. Owner decision, measured in MEASURED.md s.5 (variant B).
-    action_hint    "oneshot" (default) or "exposure" (see the module text). Any other value counts as "exposure"."""
+    action_hint    "exposure" (default: an action that is not stated) or "oneshot" (see the module text). Any other
+                   value counts as "exposure"."""
     hint = action_hint if action_hint in ACTION_HINTS else EXPOSURE
     exposure = hint == EXPOSURE
     out: dict = {"mode": "gate", "version": GATE_VERSION, "action": "hold", "reason": "", "verdict": None,
@@ -338,9 +345,10 @@ def summary_codes(gate: dict) -> dict:
 
 # ------------------------------------------------------------------------------------------------ action hint readers
 # selector -> (call, rule, word index, kind). Rules: "amount" (0 = revoke -> oneshot; at most the need -> oneshot; else
-# exposure), "flag" (false = revoke -> oneshot; true -> exposure), "always" (exposure). Selectors: keccak of the
-# signature, checked in tests/test_gate_action.py. Any selector not listed counts as oneshot (swap, transfer, payment,
-# plain call); calls wrapped in a multicall, a Safe transaction or a batch are not unwrapped (RESULT.md, risks).
+# exposure), "flag" (false = revoke -> oneshot; true -> exposure), "always" (exposure), "details" (Permit2 PermitBatch:
+# one token -> by amount; several -> exposure). Selectors: keccak of the
+# signature, checked in tests/test_gate_core.py. Any selector not listed here or in _BATCH_CALLS counts as oneshot (swap,
+# transfer, payment, plain call).
 _EXPOSURE_CALLS: dict[str, tuple[str, str, int, str]] = {
     "095ea7b3": ("approve", "amount", 1, "approval"),                      # approve(address,uint256)
     "39509351": ("increaseAllowance", "always", 1, "approval"),            # the allowance after it is not in the data
@@ -349,7 +357,7 @@ _EXPOSURE_CALLS: dict[str, tuple[str, str, int, str]] = {
     "a22cb465": ("setApprovalForAll", "flag", 1, "approval"),
     "87517c45": ("Permit2 approve", "amount", 2, "approval"),              # approve(address,address,uint160,uint48)
     "2b67b570": ("Permit2 permit (single)", "amount", 2, "approval"),
-    "2a2d80d1": ("Permit2 permit (batch)", "always", 0, "approval"),
+    "2a2d80d1": ("Permit2 permit (batch)", "details", 0, "approval"),     # one token: by amount; more: exposure
     "c04a8a10": ("approveDelegation", "amount", 1, "approval"),            # credit delegation (lending pools)
     "eecea000": ("setAuthorization", "flag", 1, "approval"),               # setAuthorization(address,bool)
     "5c19a95c": ("delegate", "always", 0, "delegation"),
@@ -402,17 +410,451 @@ def _by_amount(call: str, amount: int, need: int | None) -> dict:
     return _hint(EXPOSURE, call, f"{size} is above the {need} this transaction needs")
 
 
-def infer_action(data: Any, *, need: Any = None) -> dict:
-    """Calldata of one transaction -> {action_hint, call, why}. `need` = the token amount this transaction needs (for
-    an approval: the amount the next swap or payment spends). An approval of at most `need` (or of 0) is oneshot;
-    without `need` any other approval is exposure. Calldata that is not 0x hex, or a listed call too short to read,
-    is exposure. Pure; never raises."""
-    nd = _need(need)
-    if data is None or data == "" or data == "0x" or data == "0X":
+# selector -> (name, layout, a, b). The calls inside a known batch are read one by one; one exposure call makes the
+# batch exposure ("one held call holds all"). Layouts:
+#   tuples      T[] at argument a; the calldata is field b of each tuple, the target is field 0
+#   bytes_list  bytes[] at argument a: calls to the same contract (multicall)
+#   addr_list   address[] at argument 0 (the targets) and bytes[] at argument a (the calls), the same length
+#   call        one call: target at argument 0, bytes at argument a; b = the argument holding the operation (0 call,
+#               1 delegatecall), -1 none
+#   multisend   Safe MultiSend: packed (operation uint8, to, value, data length, data)...
+#   erc7579     ERC-7579 execute(bytes32 mode, bytes executionCalldata): call type 0x00 single, 0x01 batch, 0xff
+#               delegatecall; any other call type is not read
+#   prefix      EntryPoint v0.7 executeUserOp: the account's own calldata follows the selector
+#   ur          Universal Router execute(bytes commands, bytes[] inputs[, uint256 deadline]): one command byte per input
+# A delegatecall is read like any batch only when it goes to an official Safe MultiSend / MultiSendCallOnly of the
+# chain (table below) with multiSend calldata; every other delegatecall is exposure, and its target is a call to check.
+# Selectors: keccak of the signature, checked in tests/test_gate_core.py.
+_BATCH_CALLS: dict[str, tuple[str, str, int, int]] = {
+    "252dba42": ("Multicall3 aggregate", "tuples", 0, 1),                    # aggregate((address,bytes)[])
+    "c3077fa9": ("Multicall3 blockAndAggregate", "tuples", 0, 1),            # blockAndAggregate((address,bytes)[])
+    "bce38bd7": ("Multicall3 tryAggregate", "tuples", 1, 1),                 # tryAggregate(bool,(address,bytes)[])
+    "399542e9": ("Multicall3 tryBlockAndAggregate", "tuples", 1, 1),         # tryBlockAndAggregate(bool,(address,bytes)[])
+    "82ad56cb": ("Multicall3 aggregate3", "tuples", 0, 2),                   # aggregate3((address,bool,bytes)[])
+    "174dea71": ("Multicall3 aggregate3Value", "tuples", 0, 3),              # aggregate3Value((address,bool,uint256,bytes)[])
+    "8d80ff0a": ("Safe multiSend", "multisend", 0, 0),                       # multiSend(bytes) (MultiSend, MultiSendCallOnly)
+    "6a761202": ("Safe execTransaction", "call", 2, 3),                      # execTransaction(address,uint256,bytes,uint8,...)
+    "b61d27f6": ("account execute", "call", 2, -1),                          # execute(address,uint256,bytes)
+    "51945447": ("account execute (operation)", "call", 2, 3),               # execute(address,uint256,bytes,uint8)
+    "7bb37428": ("Safe 4337 module executeUserOp", "call", 2, 3),            # executeUserOp(address,uint256,bytes,uint8)
+    "541d63c8": ("Safe 4337 module executeUserOpWithErrorString", "call", 2, 3),
+    "18dfb3c7": ("account executeBatch", "addr_list", 1, 0),                 # executeBatch(address[],bytes[])
+    "47e1da2a": ("account executeBatch", "addr_list", 2, 0),                 # executeBatch(address[],uint256[],bytes[])
+    "34fcd5be": ("account executeBatch", "tuples", 0, 2),                    # executeBatch((address,uint256,bytes)[])
+    "e9ae5c53": ("ERC-7579 execute", "erc7579", 0, 0),                       # execute(bytes32,bytes)
+    "8dd7712f": ("executeUserOp", "prefix", 0, 0),                           # executeUserOp(PackedUserOperation,bytes32)
+    "ac9650d8": ("multicall", "bytes_list", 0, 0),                           # multicall(bytes[])
+    "5ae401dc": ("multicall (deadline)", "bytes_list", 1, 0),                # multicall(uint256,bytes[])
+    "1f0464d1": ("multicall (block hash)", "bytes_list", 1, 0),              # multicall(bytes32,bytes[])
+    "3593564c": ("Universal Router execute", "ur", 0, 0),                    # execute(bytes,bytes[],uint256)
+    "24856bc3": ("Universal Router execute", "ur", 0, 0),                    # execute(bytes,bytes[])
+}
+_MAX_DEPTH = 4                     # batches inside batches; deeper = exposure, and the calls are not checked
+_MAX_CALLS = 64                    # calls read in one transaction; more = exposure, and the calls are not checked
+
+# Universal Router commands. Source: Uniswap/universal-router contracts/libraries/Commands.sol, read at every tag
+# (v1.0.0-beta.3 to 2.2.0, 17 tags) and main 96d0a4c00b9d (2026-12-08); checked in tests/test_gate_core.py. The
+# command type mask is 0x1f in v1.0-v1.2, 0x3f in v1.4-2.0 and 0x7f from 2.1; when bits 0x20 and 0x40 are clear every
+# version reads the same type, and types 0x00-0x10 below mean the same thing in all of them (0x10: V4_SWAP in v2, a
+# Seaport purchase in v1, both one-time; 0x07 and 0x0e revert as unknown in versions that do not define them). Bit
+# 0x80 (allow revert) does not change what a command does. Any other command (0x0f, 0x11 and up, or bit 0x20 / 0x40
+# set: position-manager calls, sub-plans, APPROVE_ERC20, bridge deposits) is not read: exposure. V4_SWAP's own actions
+# are not decoded (the command is a swap).
+_UR_ONESHOT: dict[int, str] = {
+    0x00: "V3_SWAP_EXACT_IN", 0x01: "V3_SWAP_EXACT_OUT", 0x02: "PERMIT2_TRANSFER_FROM", 0x04: "SWEEP",
+    0x05: "TRANSFER", 0x06: "PAY_PORTION", 0x07: "PAY_PORTION_FULL_PRECISION", 0x08: "V2_SWAP_EXACT_IN",
+    0x09: "V2_SWAP_EXACT_OUT", 0x0B: "WRAP_ETH", 0x0C: "UNWRAP_WETH", 0x0D: "PERMIT2_TRANSFER_FROM_BATCH",
+    0x0E: "BALANCE_CHECK_ERC20", 0x10: "V4_SWAP",
+}
+# PERMIT2_PERMIT (0x0a) and PERMIT2_PERMIT_BATCH (0x03): the router calls Permit2 permit(owner, permit, signature);
+# the gate reads that call (selector) like any Permit2 permit: by amount against the need.
+_UR_PERMIT: dict[int, str] = {0x0A: "2b67b570", 0x03: "2a2d80d1"}
+
+# Safe MultiSend / MultiSendCallOnly per chain. Source: safe-global/safe-deployments at commit 1f94f2ca2d33
+# (2026-12-09), src/assets/v{1.1.1,1.3.0,1.4.1,1.5.0}/multi_send*.json; generated by work/make_safe_table.py.
+_SAFE_MULTISEND: tuple[str, ...] = (
+    "0x8d29be29923b68abfdd21e541b9374737b49cdad",  # 0 v1.1.1 MultiSend (canonical)
+    "0xa238cbeb142c10ef7ad8442c6d1f9e89e07e7761",  # 1 v1.3.0 MultiSend (canonical)
+    "0x998739bfdaadde7c933b942a68053933098f9eda",  # 2 v1.3.0 MultiSend (eip155)
+    "0x0dfcccb95225ffb03c6fbb2559b530c2b7c8a912",  # 3 v1.3.0 MultiSend (zksync)
+    "0x40a2accbd92bca938b02010e17a5b8929b49130d",  # 4 v1.3.0 MultiSendCallOnly (canonical)
+    "0xa1dabef33b3b82c7814b6d82a79e50f4ac44102b",  # 5 v1.3.0 MultiSendCallOnly (eip155)
+    "0xf220d3b4dfb23c4ade8c88e526c1353abacbc38f",  # 6 v1.3.0 MultiSendCallOnly (zksync)
+    "0x38869bf66a61cf6bdb996a6ae40d5853fd43b526",  # 7 v1.4.1 MultiSend (canonical)
+    "0x309d0b190fecca8e1d5d8309a16f7e3cb133e885",  # 8 v1.4.1 MultiSend (zksync)
+    "0x9641d764fc13c8b624c04430c7356c1c7c8102e2",  # 9 v1.4.1 MultiSendCallOnly (canonical)
+    "0x0408ef011960d02349d50286d20531229bcef773",  # 10 v1.4.1 MultiSendCallOnly (zksync)
+    "0x218543288004cd07832472d464648173c77d7eb7",  # 11 v1.5.0 MultiSend (canonical)
+    "0xa83c336b20401af773b6219ba5027174338d1836",  # 12 v1.5.0 MultiSendCallOnly (canonical)
+)
+_SAFE_MULTISEND_CHAINS: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = (  # (address indices, chain ids)
+    ((7, 9), (
+        98, 150, 151, 173, 181, 228, 263, 530, 841, 842, 938, 964, 970, 995, 1125, 1301, 1811, 2000, 2424,
+        2442, 2522, 3068, 3111, 3501, 4061, 4062, 4162, 4488, 4801, 5611, 5851, 6321, 6322, 6342, 6688, 6942,
+        7171, 7200, 7208, 7336, 7337, 7771, 8408, 8765, 8801, 8844, 9700, 10888, 11501, 11503, 14601, 18880,
+        26888, 33111, 36888, 42421, 43419, 49321, 50312, 53302, 55244, 59902, 66665, 72080, 90001, 91342,
+        97476, 97477, 98864, 98865, 98866, 98867, 98985, 105105, 205205, 210425, 325000, 381931, 444444,
+        511111, 743111, 763375, 839999, 984122, 1501869, 2206132, 2632500, 3441006, 9999999, 13863860,
+        20250407, 52164803, 65100004, 253368190, 994873017, 1417429182, 1570754601, 1660990954, 1952959480,
+        2030232745, 30143370385, 123420000220,
+    )),
+    ((1, 2, 4, 5, 7, 9, 11, 12), (
+        10, 50, 56, 81, 130, 137, 143, 146, 196, 204, 480, 677, 919, 988, 999, 1001, 1315, 1328, 1480, 1514,
+        1672, 1874, 1875, 1924, 2201, 2221, 2222, 2391, 2818, 3338, 4217, 4221, 4326, 4441, 4663, 5000, 5003,
+        5042, 5115, 5887, 6497, 6498, 7001, 8150, 8217, 8453, 9745, 9746, 10081, 10143, 11011, 13473, 13505,
+        16661, 20994, 23294, 23295, 25363, 28882, 33002, 36900, 42161, 42220, 42431, 43111, 43114, 46630,
+        48898, 57073, 59141, 59144, 80069, 80094, 81224, 84532, 99901, 127823, 167013, 222888, 534352, 560048,
+        656476, 747474, 808813, 936485, 5042002, 6281971, 11142220, 11155111, 42424242, 999999999, 1313161554,
+    )),
+    ((1, 4), (
+        3, 11, 12, 96, 123, 274, 291, 295, 296, 321, 322, 418, 424, 698, 943, 1008, 1115, 1116, 1807, 1890,
+        1891, 1984, 1998, 2001, 2002, 2008, 2019, 2020, 2021, 2331, 3737, 4078, 4460, 4509, 4918, 4919, 5165,
+        6880, 7070, 7341, 8329, 9070, 10200, 10849, 11111, 11417, 11437, 11820, 11891, 12324, 12325, 12357,
+        12553, 18231, 22776, 28979, 31612, 32323, 33401, 42170, 45000, 47805, 52924, 53456, 53457, 58008,
+        80084, 83291, 97435, 167008, 200101, 200202, 328527, 333999, 421611, 421613, 622277, 660279, 668668,
+        764984, 978657, 1000101, 161221135, 222000222, 328527624, 333000333, 888888888, 11297108099,
+        11297108109, 920637907288165,
+    )),
+    ((1, 2, 4, 5, 7, 9), (
+        25, 44, 46, 51, 239, 250, 252, 288, 336, 360, 592, 690, 870, 1101, 1135, 1516, 1625, 1740, 1750, 1923,
+        1946, 2039, 2187, 2192, 2810, 2910, 3637, 5330, 5464, 5888, 6900, 6911, 7000, 7560, 7897, 8008, 8700,
+        9001, 13371, 13746, 17000, 17069, 34443, 41455, 42793, 43113, 48899, 48900, 59140, 60808, 80085, 81457,
+        88882, 88888, 99999, 127001, 128123, 167000, 167009, 490000, 534351, 657468, 688689, 695569, 713715,
+        5064014, 6038361, 7777777, 13374202, 94204209, 111557560, 123420111, 168587773, 531050204, 666666666,
+        88153591557,
+    )),
+    ((1, 4, 7, 9), (
+        30, 39, 40, 41, 71, 97, 114, 122, 133, 169, 177, 466, 478, 1030, 1114, 1284, 1424, 1729, 1868, 2787,
+        3776, 3946, 4002, 4337, 4661, 6001, 9369, 11235, 13337, 18233, 31611, 35441, 35443, 44787, 57054,
+        80001, 80002, 111188, 175188, 200810, 200901, 278701, 421614, 555666, 12227332, 476462898, 1313161555,
+        1511670449,
+    )),
+    ((2, 5, 7, 9), (
+        16, 19, 61, 106, 155, 185, 255, 314, 747, 1111, 1337, 1442, 1663, 2358, 2390, 3636, 4157, 4158, 4653,
+        5124, 6398, 8192, 8194, 9728, 10242, 10243, 24101, 28802, 32769, 32770, 33101, 33139, 41923, 54211,
+        56288, 57000, 84531, 688688, 6985385, 7080969, 7225878, 11155420, 21000000, 245022934,
+    )),
+    ((2, 5), (
+        18, 28, 57, 69, 82, 108, 109, 111, 148, 179, 195, 420, 570, 588, 595, 599, 686, 787, 1230, 1231, 1294,
+        1559, 4689, 5001, 6102, 7332, 7700, 8333, 8822, 10000, 10001, 17172, 25327, 30303, 43288, 71401, 71402,
+        98875, 103454, 534353, 853211, 245022926,
+    )),
+    ((7, 9, 11, 12), (
+        153, 756, 757, 1995, 5031, 7979, 13441, 32380, 49088, 88811, 88817, 181228, 190415, 369369, 1440000,
+        1449000,
+    )),
+    ((1, 4, 7, 9, 11, 12), (
+        14, 31, 1285, 1287, 1329, 1439, 1776, 2345, 4153, 4202, 47763, 11155931, 3735928814,
+    )),
+    ((2, 5, 7, 9, 11, 12), (
+        63, 338, 545, 1112, 14800, 102030, 314159, 763373, 1666600000, 1666700000,
+    )),
+    ((1, 2, 4, 5), (
+        43, 83, 648, 1088, 1513, 5700, 9000,
+    )),
+    ((3, 6), (
+        280, 282, 388, 37111, 61166, 810180, 4457845,
+    )),
+    ((11, 12), (
+        714, 5424, 9302, 38833, 613419, 843843,
+    )),
+    ((0, 1, 4), (
+        4, 42, 246, 73799,
+    )),
+    ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), (
+        300, 2741, 11124,
+    )),
+    ((0, 1, 2, 4, 5, 7, 9, 11, 12), (
+        1, 100,
+    )),
+    ((0, 1, 4, 7, 9), (
+        5, 369,
+    )),
+    ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12), (
+        232, 324,
+    )),
+    ((1, 4, 11, 12), (
+        9069, 37714555429,
+    )),
+    ((3, 6, 8, 10), (
+        50104, 531050104,
+    )),
+    ((0, 7, 9), (
+        88,
+    )),
+    ((1, 2, 3, 4, 5, 6, 7, 9), (
+        240,
+    )),
+    ((1, 3, 4, 6, 7, 9), (
+        543210,
+    )),
+)
+_MULTISEND_ON: dict[int, frozenset[str]] = {c: frozenset(_SAFE_MULTISEND[i] for i in idx)
+                                            for idx, chains in _SAFE_MULTISEND_CHAINS for c in chains}
+_ADDRESS = re.compile(r"0[xX][0-9a-fA-F]{40}")          # fullmatch
+
+
+def _w(p: str, pos: int) -> int | None:
+    """The 32-byte word at byte position pos of hex p, or None past the end."""
+    t = p[2 * pos: 2 * pos + 64]
+    return int(t, 16) if len(t) == 64 else None
+
+
+def _off(p: str, pos: int, rel: int) -> int | None:
+    """The offset word at pos, relative to rel -> an absolute position inside p, or None when it points outside."""
+    v = _w(p, pos)
+    if v is None or rel + v > len(p) // 2:
+        return None
+    return rel + v
+
+
+def _addr(p: str, pos: int) -> str | None:
+    """The address word at pos -> 0x + 40 hex (lower case), or None when missing or not an address."""
+    t = p[2 * pos: 2 * pos + 64]
+    if len(t) != 64 or t[:24] != "0" * 24:
+        return None
+    return "0x" + t[24:]
+
+
+def _dyn_bytes(p: str, pos: int | None) -> str | None:
+    """ABI bytes whose length word is at pos -> its hex, or None when it does not fit."""
+    if pos is None:
+        return None
+    n = _w(p, pos)
+    if n is None or pos + 32 + n > len(p) // 2:
+        return None
+    return p[2 * (pos + 32): 2 * (pos + 32 + n)]
+
+
+def _list(p: str, pos: int | None) -> list[int] | None:
+    """A dynamic array of dynamic items whose length word is at pos -> the items' positions (None: unreadable or longer
+    than _MAX_CALLS)."""
+    if pos is None:
+        return None
+    n = _w(p, pos)
+    if n is None or n > _MAX_CALLS:
+        return None
+    base = pos + 32
+    out = []
+    for i in range(n):
+        q = _off(p, base + 32 * i, base)
+        if q is None:
+            return None
+        out.append(q)
+    return out
+
+
+def _addrs(p: str, pos: int | None) -> list[str] | None:
+    """A static address[] whose length word is at pos -> the addresses (None: unreadable or longer than _MAX_CALLS)."""
+    if pos is None:
+        return None
+    n = _w(p, pos)
+    if n is None or n > _MAX_CALLS:
+        return None
+    out = [_addr(p, pos + 32 + 32 * i) for i in range(n)]
+    return None if None in out else out  # type: ignore[return-value]
+
+
+def _unwrap(layout: str, p: str, a: int, b: int, self_to: str | None) -> list[tuple[str, bool, str | None]] | None:
+    """One batch level: p = the arguments (hex, after the selector), self_to = the contract they are sent to ->
+    [(inner calldata hex, delegatecall, target)], or None when not readable."""
+    if layout == "prefix":
+        return [(p, False, self_to)]
+    if layout == "tuples":
+        items = _list(p, _off(p, 32 * a, 0))
+        if items is None:
+            return None
+        out = []
+        for t in items:
+            to = _addr(p, t)
+            d = _dyn_bytes(p, _off(p, t + 32 * b, t))
+            if d is None or to is None:
+                return None
+            out.append((d, False, to))
+        return out
+    if layout in ("bytes_list", "addr_list"):
+        items = _list(p, _off(p, 32 * a, 0))
+        tos = _addrs(p, _off(p, 0, 0)) if layout == "addr_list" else None
+        if items is None or (layout == "addr_list" and (tos is None or len(tos) != len(items))):
+            return None
+        out = []
+        for i, q in enumerate(items):
+            d = _dyn_bytes(p, q)
+            if d is None:
+                return None
+            out.append((d, False, tos[i] if tos is not None else self_to))
+        return out
+    if layout == "call":
+        d = _dyn_bytes(p, _off(p, 32 * a, 0))
+        op = 0 if b < 0 else _w(p, 32 * b)
+        to = _addr(p, 0)
+        if d is None or op is None or to is None:
+            return None
+        return [(d, op != 0, to)]
+    if layout == "multisend":
+        blob = _dyn_bytes(p, _off(p, 32 * a, 0))
+        if blob is None:
+            return None
+        out, i = [], 0
+        while i < len(blob):
+            if len(out) >= _MAX_CALLS or len(blob) - i < 170:
+                return None
+            op = int(blob[i:i + 2], 16)
+            n = int(blob[i + 106:i + 170], 16)
+            start = i + 170
+            if start + 2 * n > len(blob):
+                return None
+            out.append((blob[start:start + 2 * n], op != 0, "0x" + blob[i + 2:i + 42]))
+            i = start + 2 * n
+        return out
+    if layout == "erc7579":
+        if len(p) < 64:
+            return None
+        blob = _dyn_bytes(p, _off(p, 32, 0))
+        if blob is None:
+            return None
+        call_type = p[:2]
+        if call_type == "00":
+            return [(blob[104:], False, "0x" + blob[:40])] if len(blob) >= 104 else None
+        if call_type == "01":
+            return _unwrap("tuples", blob, 0, 2, self_to)
+        if call_type == "ff":
+            return [(blob[40:], True, "0x" + blob[:40])] if len(blob) >= 40 else None
+        return None
+    return None
+
+
+def _permit_call(t: int, inp: str | None) -> str | None:
+    """A Universal Router PERMIT2_PERMIT / PERMIT2_PERMIT_BATCH input -> the Permit2 permit(owner, ...) calldata the
+    router sends (owner = 0: the router fills in the sender), or None when the input is not readable."""
+    if inp is None:
+        return None
+    size = len(inp) // 2
+    if t == 0x0A:                                   # (PermitSingle: 6 words, bytes signature)
+        if size < 7 * 32:
+            return None
+        off = int(inp[6 * 64:7 * 64], 16)
+        if off < 7 * 32 or off + 32 > size:
+            return None
+        return _UR_PERMIT[t] + "0" * 64 + inp[:6 * 64] + f"{off + 32:064x}" + inp[7 * 64:]
+    if size < 2 * 32:                               # (PermitBatch, bytes signature): two offsets
+        return None
+    o0, o1 = int(inp[:64], 16), int(inp[64:128], 16)
+    if o0 + 32 > size or o1 + 32 > size:
+        return None
+    return _UR_PERMIT[t] + "0" * 64 + f"{o0 + 32:064x}" + f"{o1 + 32:064x}" + inp[128:]
+
+
+def _ur(p: str, here: str, st: dict) -> bool:
+    """Universal Router commands -> st (permit calls appended to leaves, unknown commands to bad). False = not readable."""
+    cmds = _dyn_bytes(p, _off(p, 0, 0))
+    items = _list(p, _off(p, 32, 0))
+    if cmds is None or items is None or len(cmds) != 2 * len(items):
+        st["why"], st["where"] = "Universal Router commands not readable (commands and inputs do not match)", here
+        return False
+    n = len(items)
+    st["ur"] = (st["ur"] or 0) + n
+    for i, q in enumerate(items):
+        c = int(cmds[2 * i:2 * i + 2], 16)
+        t = c & 0x1F
+        if c & 0x60 or (t not in _UR_ONESHOT and t not in _UR_PERMIT):
+            st["bad"].append(_hint(EXPOSURE, here, f"command {i + 1} of {n} (0x{c:02x}) is not read (unknown, or its "
+                                                   "meaning depends on the router version): counted as long exposure"))
+            continue
+        if t in _UR_PERMIT:
+            call = _permit_call(t, _dyn_bytes(p, q))
+            if call is None or len(st["leaves"]) + len(st["via"]) >= _MAX_CALLS:
+                st["why"], st["where"] = f"Universal Router command {i + 1} of {n} (0x{c:02x}) not readable", here
+                return False
+            st["leaves"].append((call, here, None, "call"))
+    return True
+
+
+def _leaves(h: str, depth: int, where: str, self_to: str | None, chain: int | None, st: dict) -> bool:
+    """Flattens the known batch formats in calldata hex h (no 0x), sent to self_to, into st["leaves"] [(calldata hex,
+    where, target, kind)]; a batch contract reached from inside the batch goes to st["via"] (it is a target too);
+    structural exposure (a delegatecall that is not an official Safe MultiSend, a router command not read) goes to
+    st["bad"]. -> False when a batch cannot be read, is nested too deep or holds too many calls (calls and batch
+    contracts counted together)."""
+    spec = _BATCH_CALLS.get(h[:8]) if len(h) >= 8 else None
+    if spec is None:
+        if len(st["leaves"]) + len(st["via"]) >= _MAX_CALLS:
+            st["why"], st["where"] = f"more than {_MAX_CALLS} calls in one transaction", where or None
+            return False
+        st["leaves"].append((h, where, self_to, "call"))
+        return True
+    name, layout, a, b = spec
+    here = f"{where} > {name}" if where else name
+    if depth >= _MAX_DEPTH:
+        st["why"], st["where"] = "batches nested too deep to read", here
+        return False
+    if depth > 0 and self_to is not None:             # a batch contract reached from inside the batch: a target too
+        if len(st["leaves"]) + len(st["via"]) >= _MAX_CALLS:
+            st["why"], st["where"] = f"more than {_MAX_CALLS} calls in one transaction", here
+            return False
+        st["via"].append((h, here, self_to))
+    if layout == "ur":
+        return _ur(h[8:], here, st)
+    inner = _unwrap(layout, h[8:], a, b, self_to)
+    if inner is None:
+        st["why"], st["where"] = f"batch not readable (or longer than {_MAX_CALLS} calls)", here
+        return False
+    for d, delegate, to in inner:
+        if delegate:
+            if to in _MULTISEND_ON.get(chain, frozenset()) and d[:8] == "8d80ff0a":   # type: ignore[arg-type]
+                if not _leaves(d, depth + 1, here, to, chain, st):
+                    return False
+                continue
+            if len(st["leaves"]) + len(st["via"]) >= _MAX_CALLS:
+                st["why"], st["where"] = f"more than {_MAX_CALLS} calls in one transaction", here
+                return False
+            st["bad"].append(_hint(EXPOSURE, here, f"a delegatecall to {to} (not a multiSend call to an official Safe "
+                                                   "MultiSend of this chain) runs its code with the sender's own "
+                                                   "rights: counted as long exposure"))
+            st["leaves"].append((d, here, to, "delegate"))
+            continue
+        if not _leaves(d, depth + 1, here, to, chain, st):
+            return False
+    return True
+
+
+def _rule_of(h: str) -> str:
+    spec = _EXPOSURE_CALLS.get(h[:8]) if len(h) >= 8 else None
+    return spec[1] if spec else ""
+
+
+def _details(h: str) -> list[int] | None:
+    """Permit2 permit(address owner, PermitBatch, bytes) calldata -> the amounts in PermitBatch.details, or None."""
+    p = h[8:]
+    base = _off(p, 32, 0)
+    d = _off(p, base, base) if base is not None else None
+    n = _w(p, d) if d is not None else None
+    if d is None or n is None or n == 0 or n > _MAX_CALLS:
+        return None
+    out = []
+    for i in range(n):
+        amt = _w(p, d + 32 + 128 * i + 32)
+        if amt is None:
+            return None
+        out.append(amt)
+    return out
+
+
+def _approvals(h: str) -> int:
+    """How many approvals by amount the call grants (the need is per transaction: applied only when the total is 1)."""
+    r = _rule_of(h)
+    if r == "amount":
+        return 1
+    if r == "details":
+        d = _details(h)
+        return len(d) if d else 1
+    return 0
+
+
+def _single(h: str, nd: int | None) -> dict:
+    """One call that is not a batch (hex without 0x, lower case) -> {action_hint, call, why}."""
+    if h == "":
         return _hint(ONESHOT, None, "no calldata (plain transfer)")
-    if not isinstance(data, str) or not _HEX.fullmatch(data):
-        return _hint(EXPOSURE, None, "calldata is not 0x hex: counted as long exposure")
-    h = data[2:].lower()
     if len(h) < 8:
         return _hint(ONESHOT, None, "no function selector (plain transfer)")
     spec = _EXPOSURE_CALLS.get(h[:8])
@@ -422,6 +864,14 @@ def infer_action(data: Any, *, need: Any = None) -> dict:
     call, rule, idx, kind = spec
     if rule == "always":
         return _hint(EXPOSURE, call, _STAYS[kind])
+    if rule == "details":
+        amounts = _details(h)
+        if amounts is None:
+            return _hint(EXPOSURE, call, "calldata too short to read: counted as long exposure")
+        if len(amounts) > 1:
+            return _hint(EXPOSURE, call, f"approvals for {len(amounts)} tokens: the need is for one amount, so "
+                                         + _STAYS[kind])
+        return _by_amount(call, amounts[0], nd)
     w = h[8 + idx * 64: 8 + idx * 64 + 64]
     if len(w) != 64:
         return _hint(EXPOSURE, call, "calldata too short to read: counted as long exposure")
@@ -429,6 +879,83 @@ def infer_action(data: Any, *, need: Any = None) -> dict:
     if rule == "flag":
         return _hint(ONESHOT, call, "flag false (revokes)") if val == 0 else _hint(EXPOSURE, call, _STAYS[kind])
     return _by_amount(call, val, nd)
+
+
+def _batch(h: str, nd: int | None, to: str | None, chain: int | None) -> tuple[dict, dict]:
+    """A known batch: every call inside is read. -> (hint, reading). The hint: a delegatecall that is not an official
+    Safe MultiSend or a router command not read decides first, then the first exposure call. The need applies only when
+    the batch holds at most one approval by amount (with several, which approval it is for is not known)."""
+    st: dict = {"leaves": [], "via": [], "bad": [], "ur": None, "why": None, "where": None}
+    if not _leaves(h, 0, "", to, chain, st):
+        return (_hint(EXPOSURE, st["where"], f"{st['why']}: counted as long exposure"),
+                {"batch": True, "complete": False, "why": f"{st['why']}: its calls are not checked", "calls": []})
+    leaves = st["leaves"]
+    approvals = sum(_approvals(x) for x, _, _, kind in leaves if kind == "call")
+    use = nd if approvals <= 1 else None
+    first = st["bad"][0] if st["bad"] else None
+    calls = []
+    for i, (x, where, tgt, kind) in enumerate(leaves):
+        if kind == "delegate":
+            hint, path = EXPOSURE, f"{where} > delegatecall"
+        else:
+            r = _single(x, use)
+            hint, path = r["action_hint"], (f"{where} > {r['call']}" if r["call"] else where)
+            if first is None and hint == EXPOSURE:
+                why = f"call {i + 1} of {len(leaves)}: {r['why']}"
+                if nd is not None and use is None and _approvals(x):
+                    why += f" (the need is not applied: the batch holds {approvals} approvals)"
+                first = _hint(EXPOSURE, path, why)
+        calls.append({"to": tgt, "data": "0x" + x, "action_hint": hint, "call": path})
+    if first is None:
+        parts = [f"{len(leaves)} call(s)"] if leaves or st["ur"] is None else []
+        if st["ur"] is not None:
+            parts.append(f"{st['ur']} Universal Router command(s)")
+        first = _hint(ONESHOT, _BATCH_CALLS[h[:8]][0], f"batch of {' and '.join(parts)} read: none leaves a standing "
+                                                       "approval, deposit or delegation")
+    for x, where, tgt in st["via"]:                   # batch contracts inside the batch: the transaction's own hint
+        calls.append({"to": tgt, "data": "0x" + x, "action_hint": first["action_hint"], "call": where})
+    via = f" and {len(st['via'])} batch contract(s)" if st["via"] else ""
+    return first, {"batch": True, "complete": True, "why": f"{len(leaves)} call(s){via} read", "calls": calls}
+
+
+def _args(data: Any, to: Any, chain_id: Any) -> tuple[str | None, str | None, int | None, dict | None]:
+    """-> (hex without 0x lower case, to, chain, early hint)."""
+    t = to.lower() if isinstance(to, str) and _ADDRESS.fullmatch(to) else None
+    c = chain_id if isinstance(chain_id, int) and not isinstance(chain_id, bool) and chain_id >= 0 else None
+    if data is None or data == "" or data == "0x" or data == "0X":
+        return None, t, c, _hint(ONESHOT, None, "no calldata (plain transfer)")
+    if not isinstance(data, str) or not _HEX.fullmatch(data):
+        return None, t, c, _hint(EXPOSURE, None, "calldata is not 0x hex: counted as long exposure")
+    return data[2:].lower(), t, c, None
+
+
+def infer_action(data: Any, *, need: Any = None, to: Any = None, chain_id: Any = None) -> dict:
+    """Calldata of one transaction -> {action_hint, call, why}. `need` = the token amount this transaction needs (for
+    an approval: the amount the next swap or payment spends). An approval of at most `need` (or of 0) is oneshot;
+    without `need` any other approval is exposure. The calls inside a known batch are read one by one (one exposure
+    call = exposure); `to` (the transaction's destination) and `chain_id` let the reader follow calls to the same
+    contract and a delegatecall to the chain's official Safe MultiSend; any other delegatecall, a router command not
+    read, a batch that cannot be read, calldata that is not 0x hex, or a listed call too short to read, is exposure.
+    Pure; never raises."""
+    h, t, c, early = _args(data, to, chain_id)
+    if early is not None:
+        return early
+    nd = _need(need)
+    if len(h) >= 8 and h[:8] in _BATCH_CALLS:   # type: ignore[index]
+        return _batch(h, nd, t, c)[0]            # type: ignore[arg-type]
+    return _single(h, nd)                        # type: ignore[arg-type]
+
+
+def read_calls(data: Any, *, need: Any = None, to: Any = None, chain_id: Any = None) -> dict:
+    """The calls inside a batch, for the send wrappers to check like the transaction's own `to` -> {batch, complete,
+    why, calls: [{to, data, action_hint, call}]}. Not a batch: batch False, calls []. complete False: the batch could
+    not be read (nested too deep, too many calls, bytes that do not decode), so its calls cannot be checked. A call's
+    `to` is None when the reader cannot know it (the Permit2 call a Universal Router makes); its approval roles are
+    still in its data. Pure; never raises."""
+    h, t, c, early = _args(data, to, chain_id)
+    if early is None and len(h) >= 8 and h[:8] in _BATCH_CALLS:   # type: ignore[arg-type,index]
+        return _batch(h, _need(need), t, c)[1]                    # type: ignore[arg-type]
+    return {"batch": False, "complete": True, "why": "not a batch", "calls": []}
 
 
 def _uint(x: Any) -> int | None:

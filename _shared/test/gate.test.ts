@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createGate, type GateOptions, type OpView } from "../src/gate.ts";
 import { gateOptionsFromEnv, parseChainId } from "../src/env.ts";
 import { ProviderError, ProviderTimeout, type Provider } from "../src/psch/providers.ts";
-import { approve, call, transfer, A, U, B, SEL } from "../src/testing/abi-encode.ts";
+import { approve, call, encode, transfer, A, ARR, U, B, SEL } from "../src/testing/abi-encode.ts";
 import { ADDR, ANSWERS, stubFetch, TEST_API_KEY } from "../src/testing/stub-safetocall.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -120,9 +120,14 @@ test("rules: a caution without its texts is denied (gate rules hold it; strict: 
 
 // ---- gate rules: oneshot vs exposure (the action is read from each call's calldata)
 const UNLIMITED = (1n << 256n) - 1n;
+// A Universal Router swap: execute(bytes commands, bytes[] inputs, uint256 deadline) with one command,
+// V3_SWAP_EXACT_IN (0x00), input abi.encode(recipient, amountIn, amountOutMin, path, payerIsUser). The gate rules
+// read the command list (gate/0.4): a swap command is oneshot.
+const UR_SWAP = call("3593564c", B("0x00"),
+  ARR(B(encode(A(ADDR.person), U(10n ** 6n), U(1), B(`${ADDR.token}0001f4${ADDR.other.slice(2)}`), U(1)))), U(2n ** 40n));
 
 test("gate rules, oneshot: a caution with a standing authority fact only is approved for a plain call, a transfer and a swap-like call", async () => {
-  for (const data of ["0x", transfer(ADDR.person, 5), call("3593564c", U(0))]) {
+  for (const data of ["0x", transfer(ADDR.person, 5), UR_SWAP]) {
     const { gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.cautionStanding } });
     const r = await gate.check(op([c(ADDR.target, data)]), "t");
     assert.equal(r.approve, true, `${data.slice(0, 10)}: ${r.reason}`);
@@ -130,6 +135,29 @@ test("gate rules, oneshot: a caution with a standing authority fact only is appr
     assert.equal(r.records[0].rule, "gate=pass (oneshot)");
     assert.equal(r.records[0].gate_action?.action_hint, "oneshot");
     assert.deepEqual(r.records[0].gate?.[0].info.map((i) => i.code), ["single_key_authority"]);
+    if (data === UR_SWAP) assert.match(r.records[0].gate_action!.why, /1 Universal Router command\(s\) read/);
+  }
+});
+
+test("gate rules, Universal Router: a command the rules do not read, or a Permit2 permit above the need, is exposure", async () => {
+  const need = () => 10n ** 6n;
+  // PERMIT2_PERMIT input = abi.encode(PermitSingle((token, amount, expiration, nonce), spender, sigDeadline), signature);
+  // the PermitSingle is static, so its six words sit inline before the signature offset.
+  const permit = (amount: bigint) =>
+    encode(A(ADDR.token), U(amount), U(2n ** 40n), U(0), A(ADDR.target), U(2n ** 40n), B(`0x${"11".repeat(65)}`));
+  const swapInput = encode(A(ADDR.person), U(10n ** 6n), U(1), B(`${ADDR.token}0001f4${ADDR.other.slice(2)}`), U(1));
+  const ur = (commands: string, ...inputs: string[]) => call("3593564c", B(commands), ARR(...inputs.map((i) => B(i))), U(2n ** 40n));
+  const cases: Array<[string, string, boolean]> = [
+    ["permit = need + swap", ur("0x0a00", permit(10n ** 6n), swapInput), true],
+    ["permit above the need + swap", ur("0x0a00", permit((1n << 160n) - 1n), swapInput), false],
+    ["command 0x11 (not read)", ur("0x11", "0x"), false],
+  ];
+  for (const [name, data, approved] of cases) {
+    const { gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }, { approvalNeed: need });
+    const r = await gate.check(op([c(ADDR.target, data)]), "t");
+    assert.equal(r.approve, approved, `${name}: ${r.reason}`);
+    assert.equal(r.records[0].gate_action?.action_hint, approved ? "oneshot" : "exposure", name);
+    assert.equal(r.records[0].rule, approved ? "gate=pass (oneshot)" : "gate=held (exposure)", name);
   }
 });
 
@@ -154,7 +182,7 @@ test("gate rules, exposure: the same answer denies an unlimited approve, setAppr
 test("gate rules: an exact approval (approvalNeed) counts as oneshot; one unit above, or no need given, is exposure", async () => {
   const need = () => 10n ** 6n;
   let { gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }, { approvalNeed: need });
-  let r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n)), c(ADDR.target, call("3593564c", U(0)))]), "t");
+  let r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n)), c(ADDR.target, UR_SWAP)]), "t");
   assert.equal(r.approve, true, r.reason);
   assert.equal(r.records[0].gate_action?.action_hint, "oneshot");
   assert.match(r.records[0].gate_action!.why, /^exact approval/);
