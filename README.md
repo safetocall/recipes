@@ -19,9 +19,22 @@ SafeToCall is a read-only check of an EVM contract or token: `no_flags_found`, `
 | Answer | Default | Setting |
 |---|---|---|
 | `stop` | deny | none: stop always denies |
-| `caution` | deny | `STC_ON_CAUTION=allow` (Privy: `sign_on_caution=True`) |
+| `caution` | the gate rules: allow when the caution carries no trap, change risk or material gap for the call's action; deny otherwise | `STC_STRICT=true` = deny every caution (Privy: `strict=True`); `STC_ON_CAUTION=allow` = allow every caution (Privy: `sign_on_caution=True`) |
 | no answer (timeout, rate limit, error, unfinished, unreadable call) | deny | `STC_ON_ERROR=allow` = fail open, written in every record (Privy: always refuses) |
 | `no_flags_found` for every address, with `not_checked` | allow | |
+
+**Caution and the gate rules (0.2).** A caution is no longer denied as a whole. The gate rules approve a call when its
+caution answers carry no trap, no change risk (code changed recently, new contract, queued or voted change) and no
+material gap in the checks; standing facts such as "a single key can upgrade" are kept in the record. The rules also
+look at how long the call leaves funds reachable, read from its calldata:
+
+- **oneshot** (swap, transfer, payment, plain call, an approval of at most what the operation needs): the rules above;
+- **exposure** (an approval above the need or unlimited, setApprovalForAll, Permit2 approve, a deposit / supply / mint
+  into a vault or pool, a delegation): a single-key or unidentified upgrade authority also denies.
+
+An exact approval counts as oneshot: pass `approvalNeed` (Privy: `approval_need`) in code to say what the operation
+needs. The rules read the caution texts, which come with an API key; without a key every caution is denied as before.
+`STC_STRICT=true` (Privy: `strict=True`) keeps the 0.1.0 rule: every caution denies.
 
 The rules are the SafeToCall pre-send check (`psch/0.1`; its core is copied byte for byte into each TypeScript
 recipe; the shared gate and the Privy guard both pass its 28 conformance vectors) and the record is the one the SafeToCall send wrappers write

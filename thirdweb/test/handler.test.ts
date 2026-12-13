@@ -67,6 +67,9 @@ test("stop -> false with the stop reason; caution -> false by default, true with
   assert.match(r.json.reason!, /stop/);
   r = await run(setup({ [ADDR.target]: { answer: ANSWERS.caution } }).handler, body([[ADDR.target, "0", "0x"]]));
   assert.equal(r.json.isAllowed, false);
+  assert.match(r.json.reason!, /gate=held \(oneshot\)/); // no caution texts listed: the gate rules hold it
+  r = await run(setup({ [ADDR.target]: { answer: ANSWERS.caution } }, { STC_STRICT: "true" }).handler, body([[ADDR.target, "0", "0x"]]));
+  assert.equal(r.json.isAllowed, false);
   assert.match(r.json.reason!, /onCaution=block/);
   r = await run(setup({ [ADDR.target]: { answer: ANSWERS.caution } }, { STC_ON_CAUTION: "allow" }).handler, body([[ADDR.target, "0", "0x"]]));
   assert.equal(r.json.isAllowed, true);
@@ -127,4 +130,18 @@ test("a body that is not the documented shape -> 200 isAllowed false", async () 
     assert.equal(r.status, 200, raw);
     assert.equal(r.json.isAllowed, false, raw);
   }
+});
+
+test("gate rules: a standing authority fact passes a oneshot call; an unlimited approve (exposure) is denied; STC_STRICT=true denies both", async () => {
+  const standing = { "*": { answer: ANSWERS.cautionStanding } };
+  let r = await run(setup(standing).handler, body([[ADDR.target, "0", transfer(ADDR.person, 5)]]));
+  assert.equal(r.json.isAllowed, true, r.json.reason);
+  assert.match(r.json.reason!, /gate=pass \(oneshot\)/);
+  r = await run(setup(standing).handler, body([[ADDR.token, "0", approve(ADDR.spender, (1n << 256n) - 1n)]]));
+  assert.equal(r.json.isAllowed, false);
+  assert.match(r.json.reason!, /gate=held \(exposure\)/);
+  r = await run(setup(standing, { STC_STRICT: "true" }).handler, body([[ADDR.target, "0", transfer(ADDR.person, 5)]]));
+  assert.equal(r.json.isAllowed, false);
+  r = await run(setup(standing, { STC_GATE_ACTION: "exposure" }).handler, body([[ADDR.target, "0", transfer(ADDR.person, 5)]]));
+  assert.equal(r.json.isAllowed, false);
 });

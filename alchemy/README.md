@@ -2,8 +2,8 @@
 
 A small webhook for Alchemy Gas Manager **Custom Rules**. Before Gas Manager sponsors a UserOperation, it asks
 your webhook. This webhook reads which contracts the UserOperation calls, asks SafeToCall about each one, and
-answers `{"approved": false}` when the check says stop (and, by default, on caution or when no answer came
-back). Your app then does not pay gas for that call.
+answers `{"approved": false}` when the check says stop, on a caution the gate rules hold, or (by default) when no
+answer came back. Your app then does not pay gas for that call.
 
 It runs on **your** server (Node, Cloudflare Workers or Vercel). No dependencies at run time. MIT licence.
 
@@ -75,7 +75,9 @@ The page gives no timeout value. Keep `STC_TIMEOUT_MS` (default 8000) below what
 |---|---|---|
 | `ALCHEMY_WEBHOOK_SIGNING_KEY` | required | The policy's `whsec_...` key. Without it the server does not start. |
 | `SAFETOCALL_API_KEY` | none | Free developer key (`stc_free_...`) or a check-pack key. Without a key the webhook uses the free MCP route, which has a small per-IP limit and a shorter answer. |
-| `STC_ON_CAUTION` | `block` | `allow` sponsors calls whose answer is caution. |
+| `STC_ON_CAUTION` | `block` | `allow` sponsors every call whose answer is caution. |
+| `STC_STRICT` | `false` | `true` denies every caution (the 0.1.0 rule). `false`: the gate rules decide each caution (see the main README). |
+| `STC_GATE_ACTION` | `auto` | `auto` reads oneshot / exposure from each call's calldata; `exposure` treats every call as exposure. |
 | `STC_ON_ERROR` | `block` | `allow` sponsors when no verdict came back (timeout, rate limit, unreadable callData). This fails open; every record says so. |
 | `STC_ON_UNSUPPORTED_CHAIN` | `block` | Chains SafeToCall checks: 1, 8453, 42161, 10, 137, 56. |
 | `STC_ON_SELF_CALL` | `block` | `allow` sponsors calls from the account to itself (owner, module or session-key changes). They are not checked. |
@@ -90,7 +92,7 @@ The page gives no timeout value. Keep `STC_TIMEOUT_MS` (default 8000) below what
 | Situation | Answer |
 |---|---|
 | SafeToCall says `stop` for a target, spender, operator or token | `approved: false`. No setting changes this. |
-| `caution` | `false` (`STC_ON_CAUTION=allow`: true) |
+| `caution` | the gate rules: `true` when no trap, change risk or material gap for the call's action (oneshot / exposure), else `false` (`STC_STRICT=true`: always false; `STC_ON_CAUTION=allow`: always true) |
 | `no_flags_found` for every address, complete, with `not_checked` | `true` |
 | No verdict: timeout, HTTP 429 / 5xx, network error, key refused, answer not finished in time, unknown verdict, empty `not_checked`, callData this webhook cannot read, a delegatecall, too many addresses, chain id not understood | `false` (`STC_ON_ERROR=allow`: true, recorded as fail open) |
 | Chain outside the six | `false` (`STC_ON_UNSUPPORTED_CHAIN=allow`: true) |

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 /**
  * The gate against (1) the 28 psch/0.1 conformance vectors of integrations/pre-send-guard and (2) the rules
- * the webhook recipes promise: stop always denies, caution denies by default, no verdict denies by default.
+ * the webhook recipes promise: stop always denies, no verdict denies by default, a caution is decided by the gate rules
+ * for the call's action (oneshot | exposure; strict: true = every caution denies, the 0.1.0 behavior).
  */
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -11,7 +12,7 @@ import { fileURLToPath } from "node:url";
 import { createGate, type GateOptions, type OpView } from "../src/gate.ts";
 import { gateOptionsFromEnv, parseChainId } from "../src/env.ts";
 import { ProviderError, ProviderTimeout, type Provider } from "../src/psch/providers.ts";
-import { approve, call, A, U, B, SEL } from "../src/testing/abi-encode.ts";
+import { approve, call, transfer, A, U, B, SEL } from "../src/testing/abi-encode.ts";
 import { ADDR, ANSWERS, stubFetch, TEST_API_KEY } from "../src/testing/stub-safetocall.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -97,15 +98,101 @@ test("rules: stop always denies, even with every option on allow", async () => {
   assert.match(r.reason, /stop/);
 });
 
-test("rules: caution denies by default, passes with onCaution=allow", async () => {
+test("rules: a caution without its texts is denied (gate rules hold it; strict: true = onCaution=block); onCaution=allow passes", async () => {
   let { gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.caution } });
   let r = await gate.check(op([c(ADDR.target)]), "t");
   assert.equal(r.approve, false);
-  assert.equal(r.records[0].rule, "onCaution=block");
-  ({ gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.caution } }, { onCaution: "allow" }));
+  assert.equal(r.records[0].rule, "gate=held (oneshot)");
+  assert.equal(r.records[0].gate?.[0].triggers[0].code, "signals_not_listed");
+  ({ gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.caution } }, { strict: true }));
   r = await gate.check(op([c(ADDR.target)]), "t");
-  assert.equal(r.approve, true);
-  assert.equal(r.records[0].situation, "caution");
+  assert.equal(r.approve, false);
+  assert.equal(r.records[0].rule, "onCaution=block");
+  assert.equal(r.records[0].gate, undefined);
+  for (const strict of [false, true]) {
+    ({ gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.caution } }, { onCaution: "allow", strict }));
+    r = await gate.check(op([c(ADDR.target)]), "t");
+    assert.equal(r.approve, true);
+    assert.equal(r.records[0].situation, "caution");
+    assert.equal(r.records[0].rule, "onCaution=allow");
+  }
+});
+
+// ---- gate rules: oneshot vs exposure (the action is read from each call's calldata)
+const UNLIMITED = (1n << 256n) - 1n;
+
+test("gate rules, oneshot: a caution with a standing authority fact only is approved for a plain call, a transfer and a swap-like call", async () => {
+  for (const data of ["0x", transfer(ADDR.person, 5), call("3593564c", U(0))]) {
+    const { gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.cautionStanding } });
+    const r = await gate.check(op([c(ADDR.target, data)]), "t");
+    assert.equal(r.approve, true, `${data.slice(0, 10)}: ${r.reason}`);
+    assert.equal(r.records[0].situation, "caution");
+    assert.equal(r.records[0].rule, "gate=pass (oneshot)");
+    assert.equal(r.records[0].gate_action?.action_hint, "oneshot");
+    assert.deepEqual(r.records[0].gate?.[0].info.map((i) => i.code), ["single_key_authority"]);
+  }
+});
+
+test("gate rules, exposure: the same answer denies an unlimited approve, setApprovalForAll, a vault deposit and a delegation", async () => {
+  const calls: Array<[string, string]> = [
+    ["approve", approve(ADDR.spender, UNLIMITED)],
+    ["setApprovalForAll", call("a22cb465", A(ADDR.spender), U(1))],
+    ["deposit (ERC-4626)", call("6e553f65", U(10n ** 6n), A(ADDR.account))],
+    ["delegate", call("5c19a95c", A(ADDR.spender))],
+  ];
+  for (const [name, data] of calls) {
+    const { gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } });
+    const r = await gate.check(op([c(ADDR.target, data)]), "t");
+    assert.equal(r.approve, false, name);
+    assert.equal(r.records[0].rule, "gate=held (exposure)", name);
+    assert.equal(r.records[0].gate_action?.call, name);
+    assert.ok(r.records[0].gate!.every((g) => g.action_hint === "exposure" && g.triggers[0].code === "single_key_authority"), name);
+    assert.match(r.reason, /long exposure/);
+  }
+});
+
+test("gate rules: an exact approval (approvalNeed) counts as oneshot; one unit above, or no need given, is exposure", async () => {
+  const need = () => 10n ** 6n;
+  let { gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }, { approvalNeed: need });
+  let r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n)), c(ADDR.target, call("3593564c", U(0)))]), "t");
+  assert.equal(r.approve, true, r.reason);
+  assert.equal(r.records[0].gate_action?.action_hint, "oneshot");
+  assert.match(r.records[0].gate_action!.why, /^exact approval/);
+  r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n + 1n))]), "t");
+  assert.equal(r.approve, false);
+  ({ gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }));
+  r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n))]), "t");
+  assert.equal(r.approve, false);
+  assert.match(r.records[0].gate_action!.why, /needs was not given/);
+  ({ gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }, { approvalNeed: () => { throw new Error("x"); } }));
+  r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 10n ** 6n))]), "t");
+  assert.equal(r.approve, false, "a throwing approvalNeed = not given");
+  ({ gate } = gateWith({ "*": { answer: ANSWERS.cautionStanding } }, { approvalNeed: need }));
+  r = await gate.check(op([c(ADDR.token, approve(ADDR.spender, 0))]), "t");
+  assert.equal(r.approve, true, "approve(spender, 0) revokes: oneshot");
+});
+
+test("gate rules: a change risk denies every action; gateAction=exposure counts every call as exposure", async () => {
+  let { gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.cautionChange } });
+  let r = await gate.check(op([c(ADDR.target)]), "t");
+  assert.equal(r.approve, false);
+  assert.equal(r.records[0].rule, "gate=held (oneshot)");
+  assert.equal(r.records[0].gate?.[0].triggers[0].code, "code_changed_24h");
+  ({ gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.cautionStanding } }, { gateAction: "exposure" }));
+  r = await gate.check(op([c(ADDR.target)]), "t");
+  assert.equal(r.approve, false);
+  assert.equal(r.records[0].rule, "gate=held (exposure)");
+  ({ gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.cautionStanding } }, { strict: true }));
+  r = await gate.check(op([c(ADDR.target)]), "t");
+  assert.equal(r.approve, false, "strict: every caution denies, as in 0.1.0");
+  assert.equal(r.records[0].rule, "onCaution=block");
+});
+
+test("gate rules: one held call in a batch denies the whole UserOperation; no_flags_found calls are unchanged", async () => {
+  const { gate } = gateWith({ [ADDR.target]: { answer: ANSWERS.noFlags }, [ADDR.token]: { answer: ANSWERS.cautionStanding }, [ADDR.spender]: { answer: ANSWERS.noFlags } });
+  const r = await gate.check(op([c(ADDR.target), c(ADDR.token, approve(ADDR.spender, UNLIMITED))]), "t");
+  assert.equal(r.approve, false);
+  assert.deepEqual(r.records.map((x) => [x.situation, x.rule]), [["no_flags_found", "no_flags_found"], ["caution", "gate=held (exposure)"]]);
 });
 
 test("rules: no_flags_found passes; records keep the raw answer and not_checked", async () => {
@@ -232,6 +319,14 @@ test("options: bad values are refused at start; env parsing", () => {
   assert.throws(() => gateOptionsFromEnv({ STC_ON_ERROR: "maybe" }, "t"), /STC_ON_ERROR/);
   assert.throws(() => gateOptionsFromEnv({ STC_TRUSTED_DELEGATES: "0x12" }, "t"), /STC_TRUSTED_DELEGATES/);
   assert.throws(() => gateOptionsFromEnv({ STC_API_URL: "http://evil.example" }, "t"), /STC_API_URL/);
+  assert.throws(() => createGate({ client: "t", strict: "yes" as never }), /strict/);
+  assert.throws(() => createGate({ client: "t", gateAction: "oneshot" as never }), /gateAction/);
+  assert.throws(() => gateOptionsFromEnv({ STC_STRICT: "maybe" }, "t"), /STC_STRICT/);
+  assert.throws(() => gateOptionsFromEnv({ STC_GATE_ACTION: "oneshot" }, "t"), /STC_GATE_ACTION/);
+  assert.equal(gateOptionsFromEnv({}, "t").strict, undefined);
+  assert.equal(gateOptionsFromEnv({ STC_STRICT: "true" }, "t").strict, true);
+  assert.equal(gateOptionsFromEnv({ STC_STRICT: "0" }, "t").strict, false);
+  assert.equal(gateOptionsFromEnv({ STC_GATE_ACTION: "Exposure" }, "t").gateAction, "exposure");
   const o = gateOptionsFromEnv({ STC_ON_CAUTION: "allow", STC_TIMEOUT_MS: "5000", STC_MAX_ADDRESSES: "4" }, "t");
   assert.equal(o.onCaution, "allow");
   assert.equal(o.timeoutMs, 5000);

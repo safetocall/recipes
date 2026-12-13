@@ -56,7 +56,7 @@ def offline_post(kind):
 
 def main(argv):
     guard_key = ec.generate_private_key(ec.SECP256R1())   # throwaway, never saved
-    policy = GuardPolicy()                                # refuse caution; key from SAFETOCALL_API_KEY if set
+    policy = GuardPolicy()                                # caution: the gate rules; key from SAFETOCALL_API_KEY if set
     if len(argv) >= 2 and argv[0] == "--offline":
         req = privy_request(8453, PLACEHOLDER_TO)
         with mock.patch.object(guard.requests, "post", offline_post(argv[1])):

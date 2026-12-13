@@ -14,6 +14,22 @@ export const ANSWERS = {
   noFlags: { verdict: "no_flags_found", reason: "no warning signal in the checks that ran", not_checked: NC, complete: true },
   caution: { verdict: "caution", reason: "upgrade authority is a single key", not_checked: NC, complete: true, caution_kind: "issuer_control" },
   stop: { verdict: "stop", reason: "the code was upgraded less than 24 h ago", not_checked: NC, complete: true },
+  // full answers (API key) whose caution texts the gate rules read
+  cautionStanding: {
+    verdict: "caution",
+    reason: "upgrade authority is a single key",
+    not_checked: NC,
+    complete: true,
+    caution_kind: "issuer_control",
+    verdict_signals: ["upgrade authority 0x5555555555555555555555555555555555555555 ends in a single key"],
+  },
+  cautionChange: {
+    verdict: "caution",
+    reason: "code changed recently",
+    not_checked: NC,
+    complete: true,
+    verdict_signals: ["code changed 3.0 h ago (implementation 0x6666666666666666666666666666666666666666)"],
+  },
   partial: { verdict: "caution", reason: "check not finished yet", not_checked: NC, complete: false, pending: { retry_after_s: 8 } },
   unknownVerdict: { verdict: "safe", reason: "x", not_checked: NC },
   noNotChecked: { verdict: "no_flags_found", reason: "x", not_checked: [] },

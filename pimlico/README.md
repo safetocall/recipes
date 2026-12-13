@@ -2,7 +2,7 @@
 
 Pimlico sponsorship policies can call a webhook to approve or reject each sponsorship request. This webhook reads
 which contracts the UserOperation calls, asks SafeToCall about each one, and answers `{"sponsor": false}` when the
-check says stop, and by default on caution or when no answer came back.
+check says stop, on a caution the gate rules hold, and by default when no answer came back.
 
 It runs on **your** server (Node, Cloudflare Workers or Vercel). No dependencies at run time. MIT licence.
 
@@ -61,6 +61,8 @@ control, including a hosted one from us: that would hand over your Pimlico key.
 | `PIMLICO_WEBHOOK_SECRET` | required | `pim_whsec_...` from the policy settings. Without it the server does not start. |
 | `SAFETOCALL_API_KEY` | none | Free developer key or a check-pack key. Without a key: the free MCP route (small per-IP limit, shorter answer). |
 | `STC_ON_CAUTION`, `STC_ON_ERROR`, `STC_ON_UNSUPPORTED_CHAIN`, `STC_ON_SELF_CALL` | `block` | `allow` relaxes that case. `STC_ON_ERROR=allow` fails open and says so in every record. |
+| `STC_STRICT` | `false` | `true` denies every caution (the 0.1.0 rule). `false`: the gate rules decide each caution (see the main README). |
+| `STC_GATE_ACTION` | `auto` | `auto` reads oneshot / exposure from each call's calldata; `exposure` treats every call as exposure. |
 | `STC_TRUSTED_DELEGATES` | empty | EIP-7702 delegate addresses you chose; without it an EIP-7702 authorization is "no verdict". |
 | `STC_TIMEOUT_MS` | `8000` | Time for all checks of one request. |
 | `STC_MAX_ADDRESSES` | `8` | Most distinct addresses checked per UserOperation; more = no verdict. |
@@ -72,7 +74,7 @@ control, including a hosted one from us: that would hand over your Pimlico key.
 | Situation | Answer |
 |---|---|
 | SafeToCall says `stop` for a target, spender, operator or token | `sponsor: false`. No setting changes this. |
-| `caution` | `false` (`STC_ON_CAUTION=allow`: true) |
+| `caution` | the gate rules: `true` when no trap, change risk or material gap for the call's action (oneshot / exposure), else `false` (`STC_STRICT=true`: always false; `STC_ON_CAUTION=allow`: always true) |
 | `no_flags_found` for every address, complete, with `not_checked` | `true` |
 | No verdict: timeout, HTTP 429 / 5xx, network error, key refused, unfinished answer, unknown verdict, callData this webhook cannot read, a delegatecall, too many addresses | `false` (`STC_ON_ERROR=allow`: true, fail open) |
 | Chain outside 1, 8453, 42161, 10, 137, 56 / account self-call / EIP-7702 authorization | `false` by default (see settings) |

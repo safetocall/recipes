@@ -9,7 +9,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { FINALIZED, handlerFromEnv, REQUESTED } from "../src/handler.ts";
 import { base57Decode, PIMLICO_ALPHABET, signingKeyFromSecret, verifyWebhook } from "../src/verify.ts";
-import { A, ARR, approve, B, B32, call, encode, SEL, TUP, U } from "../src/safetocall/testing/abi-encode.ts";
+import { A, ARR, approve, B, B32, call, encode, SEL, transfer, TUP, U } from "../src/safetocall/testing/abi-encode.ts";
 import { ADDR, ANSWERS, stubFetch, TEST_API_KEY, type Spec } from "../src/safetocall/testing/stub-safetocall.ts";
 
 function base57Encode(bytes: Uint8Array): string {
@@ -146,4 +146,11 @@ test("finalized -> 200 {} without a check; unknown type -> 400; GET -> 405; bad 
   assert.equal((await handler(new Request("https://h/", { method: "GET" }))).status, 405);
   assert.equal((await run(handler, "not json")).status, 400);
   assert.throws(() => handlerFromEnv({ SAFETOCALL_API_KEY: TEST_API_KEY }), /PIMLICO_WEBHOOK_SECRET/);
+});
+
+test("gate rules: a standing authority fact sponsors a oneshot call; an unlimited approve (exposure) does not; STC_STRICT=true denies both", async () => {
+  const standing = { "*": { answer: ANSWERS.cautionStanding } };
+  assert.deepEqual((await run(setup(standing).handler, payload(single(ADDR.target, transfer(ADDR.person, 5))))).json, { sponsor: true });
+  assert.deepEqual((await run(setup(standing).handler, payload(single(ADDR.token, approve(ADDR.spender, (1n << 256n) - 1n))))).json, { sponsor: false });
+  assert.deepEqual((await run(setup(standing, { STC_STRICT: "true" }).handler, payload(single(ADDR.target, transfer(ADDR.person, 5))))).json, { sponsor: false });
 });

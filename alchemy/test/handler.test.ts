@@ -173,3 +173,11 @@ test("a signed body that is not the documented shape -> false, not a crash", asy
     assert.deepEqual(r.json, { approved: false }, raw);
   }
 });
+
+test("gate rules: a standing authority fact sponsors a oneshot call; an unlimited approve (exposure) does not; STC_STRICT=true denies both", async () => {
+  const standing = { "*": { answer: ANSWERS.cautionStanding } };
+  assert.deepEqual((await run(setup(standing).handler, body(single(ADDR.target, transfer(ADDR.person, 5))))).json, { approved: true });
+  assert.deepEqual((await run(setup(standing).handler, body(single(ADDR.token, approve(ADDR.spender, (1n << 256n) - 1n))))).json, { approved: false });
+  assert.deepEqual((await run(setup(standing, { STC_STRICT: "true" }).handler, body(single(ADDR.target, transfer(ADDR.person, 5))))).json, { approved: false });
+  assert.deepEqual((await run(setup({ "*": { answer: ANSWERS.cautionChange } }).handler, body(single(ADDR.target)))).json, { approved: false });
+});

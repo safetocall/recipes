@@ -3,7 +3,7 @@
 thirdweb lets each project set its own **server verifier** for sponsored transactions: on every sponsored user
 transaction thirdweb calls your backend and sponsors only if it answers `isAllowed: true`. This verifier asks
 SafeToCall about each contract the transaction calls and answers `isAllowed: false` (with a reason) when the check
-says stop, and by default on caution or when no answer came back.
+says stop, on a caution the gate rules hold, and by default when no answer came back.
 
 It runs on **your** server (Node, Cloudflare Workers or Vercel). No dependencies at run time. MIT licence.
 
@@ -67,6 +67,8 @@ Because the request is not signed, this verifier requires a shared secret in a h
 | `THIRDWEB_CLIENT_ID` | none | If set, requests for another client id are answered `isAllowed: false` without a check. |
 | `SAFETOCALL_API_KEY` | none | Free developer key or a check-pack key. Without a key: the free MCP route (small per-IP limit, shorter answer). |
 | `STC_ON_CAUTION`, `STC_ON_ERROR`, `STC_ON_UNSUPPORTED_CHAIN`, `STC_ON_SELF_CALL` | `block` | `allow` relaxes that case (see the table below). `STC_ON_ERROR=allow` fails open and says so in every record and reason. |
+| `STC_STRICT` | `false` | `true` denies every caution (the 0.1.0 rule). `false`: the gate rules decide each caution (see the main README). |
+| `STC_GATE_ACTION` | `auto` | `auto` reads oneshot / exposure from each call's calldata; `exposure` treats every call as exposure. |
 | `STC_TIMEOUT_MS` | `8000` | Time for all checks of one request. |
 | `STC_MAX_ADDRESSES` | `8` | Most distinct addresses checked per request; more = no verdict. |
 | `STC_RPC_URL_<chainId>` | none | Your RPC: a call to an address without contract code (a plain transfer to a person) passes without a check. |
@@ -77,7 +79,7 @@ Because the request is not signed, this verifier requires a shared secret in a h
 | Situation | Answer |
 |---|---|
 | SafeToCall says `stop` for a target, spender, operator or token | `isAllowed: false`. No setting changes this. |
-| `caution` | `false` (`STC_ON_CAUTION=allow`: true) |
+| `caution` | the gate rules: `true` when no trap, change risk or material gap for the call's action (oneshot / exposure), else `false` (`STC_STRICT=true`: always false; `STC_ON_CAUTION=allow`: always true) |
 | `no_flags_found` for every address, complete, with `not_checked` | `true` |
 | No verdict: timeout, HTTP 429 / 5xx, network error, key refused, unfinished answer, unknown verdict, empty `not_checked`, too many addresses | `false` (`STC_ON_ERROR=allow`: true, fail open) |
 | `userOp.data` missing (no calldata, so approvals cannot be read) | targets are still checked (a stop still denies), the result is no verdict: `false` by default |

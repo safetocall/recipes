@@ -36,7 +36,7 @@ and the shared record added (diff below).
 
    ```sh
    python example.py --offline stop            # refused
-   python example.py --offline caution         # refused (default)
+   python example.py --offline caution         # refused (a caution without its texts; see "caution" below)
    python example.py --offline no_flags_found  # signed
    python example.py 8453 0x<contract>         # a real SafeToCall check with your key
    ```
@@ -49,7 +49,7 @@ and the shared record added (diff below).
 
    ```python
    from guard import GuardPolicy, review_and_cosign, send_record, precheck
-   policy = GuardPolicy()                       # refuse on caution; key from SAFETOCALL_API_KEY
+   policy = GuardPolicy()                       # caution: the gate rules; key from SAFETOCALL_API_KEY
    precheck(8453, tx, policy)                   # optional, early: warms the check of a new contract
    d = review_and_cosign(request, guard_key, policy)
    log(send_record(d, request))                 # safetocall-send/0.1 record for your audit log
@@ -62,7 +62,10 @@ and the shared record added (diff below).
 | Setting | Default | What it does |
 |---|---|---|
 | `SAFETOCALL_API_KEY` (env) or `GuardPolicy(api_key=...)` | none | Sent as `Authorization: Bearer` on the SafeToCall MCP call: full signed answer, the key's limits. Without a key: the free MCP route (small limit per caller). Never shown in `repr()` or in a record. |
-| `sign_on_caution` | `False` | `True` signs on caution and logs the reason. |
+| `sign_on_caution` | `False` | `True` signs every caution and logs the reason. |
+| `strict` | `False` | `True` refuses every caution (the 0.1.0 rule). `False`: the gate rules decide each caution. |
+| `gate_action` | `"auto"` | `"auto"` reads oneshot / exposure from the calldata; `"exposure"` treats every request as exposure. |
+| `approval_need` | `None` | `approval_need(tx) -> int`: the token amount the transaction needs. An approval of at most this counts as oneshot (exact approval). |
 | `max_wait_s` | `10` | Sign-time budget; then refuse. |
 | `max_expiry_s` | `600` | `privy-request-expiry` must be at most this far ahead (limits replay of a signed request). |
 | `allowed_rpc_methods` | `("eth_signTransaction",)` | Anything else is refused. |
@@ -73,13 +76,13 @@ and the shared record added (diff below).
 | Situation | Guard |
 |---|---|
 | Any address `stop` | refuse |
-| Any address `caution` | refuse (`sign_on_caution=True`: sign and log) |
+| Any address `caution` | the gate rules (`safetocall_gate.py`): sign when no caution answer carries a trap, change risk or material gap for the transaction's action (oneshot / exposure, read from the calldata); else refuse. `strict=True`: refuse; `sign_on_caution=True`: sign and log |
 | Every address `no_flags_found`, with `not_checked` | sign |
 | Timeout, rate limit, HTTP or network error, answer with no verdict or no `not_checked`, check not finished within `max_wait_s`, malformed key | refuse |
 | Approval calldata that does not decode | refuse |
 | Request not a Privy wallet RPC `POST`, method not allowed, expiry missing / past / too far, no `to` | refuse |
 
-These are the shared rules (stop always refuses; caution refuses by default; no answer refuses). The tests run the
+These are the shared rules (stop always refuses; caution follows the gate rules; no answer refuses). The tests run the
 28 `psch/0.1` conformance vectors through `review_and_cosign`: every "allow" vector signs, every other vector refuses.
 
 ## What is checked / not checked

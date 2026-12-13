@@ -10,10 +10,22 @@ address the exact request body touches: the `to` address, plus the spender
 Permit2 approve+permit calldata.
 
   any address "stop"          -> refuse (no signature)
-  any address "caution"       -> refuse by default; sign and log the reason only if sign_on_caution=True
+  any address "caution"       -> the gate rules (safetocall_gate.py, default): sign when no caution
+                                 answer carries a trap, a change risk or a material gap for this
+                                 transaction's action; refuse otherwise. The action is read from the
+                                 calldata: an approval above the need (policy.approval_need) or
+                                 unlimited, setApprovalForAll, Permit2 approve, a deposit / supply /
+                                 mint into a vault or pool, a delegation = "exposure" (then a
+                                 single-key or unidentified upgrade authority also refuses); anything
+                                 else = "oneshot". strict=True: refuse every caution (the 0.1.0
+                                 behavior). sign_on_caution=True: sign every caution and log it.
   all "no_flags_found"        -> sign
   error / timeout / rate limit / no verdict / no not_checked /
   check not finished in time  -> refuse ("fail closed")
+
+The gate rules read the caution texts (verdict_signals). With an API key the
+MCP call returns the full answer; without one the free answer lists no texts,
+and every caution is refused as before.
 
 The guard also refuses requests without a short privy-request-expiry, so its
 signature cannot be replayed for long.
@@ -54,6 +66,7 @@ import requests
 from eth_abi import decode as abi_decode
 from eth_utils import keccak
 
+import safetocall_gate as gate_rules
 from privy_sign import build_payload, canonical_json, sign_payload
 
 SAFETOCALL_MCP = "https://safetocall.xyz/mcp"
@@ -68,7 +81,11 @@ RPC_URL_RE = re.compile(r"^https://api\.privy\.io/v1/wallets/[A-Za-z0-9]+/rpc$")
 
 @dataclass
 class GuardPolicy:
-    sign_on_caution: bool = False                # default: refuse caution (a person decides); set True to sign and log
+    sign_on_caution: bool = False                # True: sign every caution and log it (overrides the gate rules)
+    strict: bool = False                         # True: refuse every caution (0.1.0); False: the gate rules decide
+    gate_action: str = "auto"                    # "auto": action read from the calldata; "exposure": every request
+    approval_need: object = None                 # optional approval_need(tx) -> int | None: the token amount this
+                                                 # transaction needs; an approval of at most this = oneshot
     allowed_rpc_methods: tuple = ("eth_signTransaction",)
     request_timeout_s: float = 10.0              # one HTTP call to SafeToCall
     max_wait_s: float = 10.0                     # sign time: total budget, then refuse
@@ -101,6 +118,12 @@ class Decision:
     # SHA-256 (hex) of the canonical Privy payload of the reviewed request,
     # set once the request shape was accepted; binds the answers to the request.
     request_sha256: str | None = None
+    # The caution rule that decided ("gate=pass (oneshot)", "gate=held (exposure)",
+    # "sign_on_caution=True", "sign_on_caution=False"); None when no caution was found.
+    rule: str | None = None
+    # Gate rules only: the rules' result per caution answer, and the action used.
+    gate: list = field(default_factory=list)
+    gate_action: dict | None = None
 
 
 class SafeToCallAnswer(dict):
@@ -133,6 +156,11 @@ def decision_record(decision: "Decision") -> dict:
         "safetocall_ms": d.safetocall_ms,
         "safetocall_calls": d.safetocall_calls,
         "notes": list(d.notes),
+        "rule": d.rule,
+        "gate_action": d.gate_action,
+        "gate": [{"role": g["role"], "address": g["address"], "action": g["action"],
+                  "action_hint": g.get("action_hint"), "reason": g["reason"],
+                  "trigger_codes": [t["code"] for t in g.get("triggers") or []]} for g in d.gate],
         "answers": [dict(x) for x in d.answers],
     }
 
@@ -279,11 +307,24 @@ def precheck(chain_id: int, tx_or_addresses, policy: GuardPolicy):
 
 
 # ---------------------------------------------------------------- the guard
+def gate_action_of(tx: dict, policy: GuardPolicy) -> dict:
+    """The action hint for the gate rules: the stricter of policy.gate_action and the calldata."""
+    if policy.gate_action == gate_rules.EXPOSURE:
+        return {"action_hint": gate_rules.EXPOSURE, "call": None, "why": "gate_action is exposure"}
+    try:
+        need = policy.approval_need(tx) if callable(policy.approval_need) else None
+    except Exception:  # noqa: BLE001 - not given: an approval then counts as exposure
+        need = None
+    return gate_rules.infer_action(tx.get("data") or "0x", need=need)
+
+
 def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
                       checker=check_contract) -> Decision:
     """request = {"method", "url", "body", "headers"} exactly as it will be
     sent to Privy. Returns a Decision; .signature is None unless allowed."""
     # 1. Refuse any request shape we do not understand.
+    if policy.gate_action not in ("auto", gate_rules.EXPOSURE):
+        return Decision(False, None, None, "refused: policy.gate_action must be 'auto' or 'exposure'")
     try:
         if request["method"].upper() != "POST" or not RPC_URL_RE.match(request["url"]):
             return Decision(False, None, None, "refused: not a Privy wallet RPC request")
@@ -319,6 +360,7 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
     rank = {"no_flags_found": 0, "caution": 1, "stop": 2}
     worst = "no_flags_found"
     seen = {}
+    cautions = []                                 # (role, address, answer) for the gate rules
     for role, addr in targets:
         key = addr.lower()
         if key in seen:
@@ -361,6 +403,7 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
             worst = verdict
         if verdict == "caution":
             d.notes.append(f"CAUTION on {role} {addr}: {ans.get('reason')}")
+            cautions.append((role, addr, ans))
         if verdict == "stop":
             d.verdict = "stop"
             d.reason = f"refused: {role} {addr} verdict stop ({ans.get('reason')})"
@@ -369,16 +412,33 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
 
     # 3. Policy.
     if worst == "caution":
-        if not policy.sign_on_caution:
+        if policy.sign_on_caution:
+            d.rule = "sign_on_caution=True"
+            d.notes.append("caution logged above; signing per policy sign_on_caution=True")
+        elif policy.strict:
+            d.rule = "sign_on_caution=False"
             d.reason = "refused: verdict caution and sign_on_caution=False"
             return d
-        d.notes.append("caution logged above; signing per policy sign_on_caution=True")
+        else:
+            d.gate_action = gate_action_of(tx, policy)
+            hint = d.gate_action["action_hint"]
+            d.gate = [{"role": r, "address": a, **gate_rules.evaluate(dict(ans), action_hint=hint)}
+                      for r, a, ans in cautions]
+            held = [g for g in d.gate if g["action"] != "pass"]
+            act = hint + (f" ({d.gate_action['call']})" if d.gate_action.get("call") else "")
+            if held:
+                d.rule = f"gate=held ({hint})"
+                d.reason = (f"refused: caution held by the gate rules (action {act}): "
+                            + "; ".join(f"{g['role']} {g['address']}: {g['reason']}" for g in held))[:600]
+                return d
+            d.rule = f"gate=pass ({hint})"
+            d.notes.append(f"caution passed the gate rules (action {act}): no trap, change risk or material gap")
 
     # 4. Co-sign the exact request.
     payload = build_payload(request["method"], request["url"], request["body"], request["headers"])
     d.signature = sign_payload(payload, guard_key)
     d.sign = True
-    d.reason = f"signed: worst verdict {worst} over {len(seen)} address(es)"
+    d.reason = f"signed: worst verdict {worst} over {len(seen)} address(es)" + (f"; {d.rule}" if d.rule else "")
     return d
 
 
@@ -402,11 +462,11 @@ def send_record(decision: "Decision", request: dict | None = None) -> dict:
         call = None
     if d.sign:
         situation = "caution" if d.verdict == "caution" else "no_flags_found"
-        rule = "sign_on_caution=True" if d.verdict == "caution" else "no_flags_found"
+        rule = (d.rule or "sign_on_caution=True") if d.verdict == "caution" else "no_flags_found"
     elif d.verdict == "stop":
         situation, rule = "stop", "stop"
     elif d.verdict == "caution" or d.reason.startswith("refused: verdict caution"):
-        situation, rule = "caution", "sign_on_caution=False"
+        situation, rule = "caution", d.rule or "sign_on_caution=False"
     else:
         situation, rule = "unverified", "fail closed"
     not_checked, complete = [], {}
@@ -443,5 +503,9 @@ def send_record(decision: "Decision", request: dict | None = None) -> dict:
                      for r, a, v, _ms, _c in d.checked],
         "psch": None,
         "request_sha256": d.request_sha256,
+        **({"gate": [{"role": g["role"], "address": g["address"], "action": g["action"],
+                      "action_hint": g.get("action_hint"), "reason": g["reason"],
+                      "trigger_codes": [t["code"] for t in g.get("triggers") or []]} for g in d.gate],
+            "gate_action": d.gate_action} if d.gate else {}),
         "answers": [dict(x) for x in d.answers],
     }

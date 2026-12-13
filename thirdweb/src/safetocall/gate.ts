@@ -7,7 +7,19 @@
  * webhook has nobody to ask, so every "ask a person" case is decided by a fixed option, and every default denies:
  *
  *   stop (on a target, spender, operator or token) -> deny. No option changes this.
- *   caution                                        -> onCaution: "block" (default) | "allow"
+ *   caution                                        -> the gate rules (./gatemode.ts, default): approve the call when
+ *                                                     no caution answer carries a trap, a change risk or a material
+ *                                                     gap for this action; deny otherwise. The action is read from the
+ *                                                     call's calldata (inferAction): an approval above the need or
+ *                                                     unlimited, setApprovalForAll, Permit2 approve, a deposit /
+ *                                                     supply / mint into a vault or pool, a delegation = "exposure"
+ *                                                     (then a single-key or unidentified upgrade authority also
+ *                                                     denies); anything else = "oneshot". The rules read the caution
+ *                                                     texts: without an API key (free MCP route, no texts) every
+ *                                                     caution is denied as before.
+ *                                                     strict: true -> onCaution decides every caution: "block"
+ *                                                     (default) | "allow" (the 0.1.0 behavior). onCaution "allow"
+ *                                                     approves every caution in both modes.
  *   no_flags_found, complete, not_checked[] given  -> this call passes
  *   no verdict: timeout, HTTP 429, HTTP / network error, key refused, partial answer at the end of the time
  *   budget, unknown verdict, malformed answer, approval calldata that does not decode, account callData that
@@ -29,6 +41,7 @@ import { audit, Guard, normalizeRequest, targetsOf, type Check as PschCheck, typ
 import { ProviderTimeout, SafeToCallProvider, type CheckOptions, type Provider } from "./psch/providers.ts";
 import { SafeToCallHttpProvider } from "./http-provider.ts";
 import type { AccountCall } from "./userop.ts";
+import { evaluateGate, inferAction, type ActionInference, type GateResult as RulesResult } from "./gatemode.ts";
 
 export const SEND_RECORD_SCHEMA = "safetocall-send/0.1";
 export const SUPPORTED_CHAIN_IDS: readonly number[] = Object.freeze([1, 8453, 42161, 10, 137, 56]);
@@ -60,6 +73,14 @@ export interface GateOptions {
   apiUrl?: string;
   fetch?: typeof fetch;
   onCaution?: Mode;
+  /** true: every caution follows onCaution (default "block"): the 0.1.0 behavior. false (default): a caution is decided
+   * by the gate rules (./gatemode.ts) for the action read from the call's calldata. */
+  strict?: boolean;
+  /** Gate rules: "auto" (default) reads the action from each call's calldata; "exposure" counts every call as exposure. */
+  gateAction?: "auto" | "exposure";
+  /** Gate rules: for an approval call, the token amount this UserOperation needs. An approval of at most this amount
+   * counts as oneshot (exact approval); without it any other approval counts as exposure. A thrown error = not given. */
+  approvalNeed?: (call: AccountCall, view: OpView) => bigint | number | null | undefined;
   onError?: Mode;
   onUnsupportedChain?: Mode;
   onSelfCall?: Mode;
@@ -94,6 +115,10 @@ export interface SendRecord {
   psch: Record<string, unknown> | null;
   /** Where the call sits in the UserOperation ("executeBatch[1]", ...). */
   via?: string;
+  /** Gate rules only (not strict): the rules' result for each caution answer of this call. */
+  gate?: Array<RulesResult & { role: string; address: string }>;
+  /** Gate rules only: the action used (oneshot | exposure) and where it was read from. */
+  gate_action?: ActionInference;
 }
 
 export interface GateResult {
@@ -108,6 +133,7 @@ export interface GateResult {
 const MODES: readonly Mode[] = ["block", "allow"];
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 const isPartial = (a: unknown) => isObj(a) && (a.complete === false || Boolean(a.pending));
+const GATE_ACTIONS = ["auto", "exposure"] as const;
 const NO_CHECK = (why: string) => [`everything: no check was run (${why})`];
 
 function notCheckedOf(checks: PschCheck[]): string[] {
@@ -192,6 +218,8 @@ export function createGate(options: GateOptions): Gate {
     const v = opts[k];
     if (v !== undefined && !MODES.includes(v)) throw new Error(`safetocall gate: ${k} must be "block" or "allow"`);
   }
+  if (opts.strict !== undefined && typeof opts.strict !== "boolean") throw new Error("safetocall gate: strict must be true or false");
+  if (opts.gateAction !== undefined && !GATE_ACTIONS.includes(opts.gateAction)) throw new Error('safetocall gate: gateAction must be "auto" or "exposure"');
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!(timeoutMs > 0 && timeoutMs <= 60_000)) throw new Error("safetocall gate: timeoutMs must be > 0 and <= 60000");
   const maxAddresses = opts.maxAddresses ?? DEFAULT_MAX_ADDRESSES;
@@ -200,6 +228,7 @@ export function createGate(options: GateOptions): Gate {
   const onError: Mode = opts.onError ?? "block";
   const onUnsupported: Mode = opts.onUnsupportedChain ?? "block";
   const onSelfCall: Mode = opts.onSelfCall ?? "block";
+  const strict = opts.strict === true;
   const trusted = new Set((opts.trustedDelegates ?? []).map((a) => a.toLowerCase()));
   const customProviders = Array.isArray(opts.providers) && opts.providers.length > 0;
   const userAgent = `${opts.client} (recipe safetocall)`;
@@ -215,6 +244,16 @@ export function createGate(options: GateOptions): Gate {
             }),
       ];
   const failRule = (label: string, mode: Mode) => `${label}=${mode}${label === "onError" && mode === "allow" ? " (fail open)" : ""}`;
+  const actionOf = (call: AccountCall, view: OpView): ActionInference => {
+    if (opts.gateAction === "exposure") return { action_hint: "exposure", call: null, why: "gateAction is exposure" };
+    let need: bigint | number | null | undefined = null;
+    try {
+      need = opts.approvalNeed ? opts.approvalNeed(call, view) : null;
+    } catch {
+      need = null; // not given: an approval then counts as exposure
+    }
+    return inferAction(call.data, { need: need ?? null });
+  };
 
   async function check(view: OpView, method: string): Promise<GateResult> {
     const providers = baseProviders.map((p) => new MemoProvider(new PollingProvider(p)));
@@ -390,8 +429,23 @@ export function createGate(options: GateOptions): Gate {
       }
       const steps: Array<{ mode: Mode; rule: string }> = [];
       if (unverifiedReasons.length) steps.push({ mode: onError, rule: failRule("onError", onError) });
-      if (cautions.length) steps.push({ mode: onCaution, rule: `onCaution=${onCaution}` });
-      const reasons = [...unverifiedReasons, ...cautions.map((c) => c.reason)];
+      let gates: SendRecord["gate"];
+      let gateAction: ActionInference | undefined;
+      const notes: string[] = [];
+      if (cautions.length) {
+        if (strict || onCaution === "allow") {
+          steps.push({ mode: onCaution, rule: `onCaution=${onCaution}` });
+        } else {
+          // the gate rules: a caution passes when it carries no trap, change risk or material gap for this action
+          gateAction = actionOf(j.call, view);
+          const hint = gateAction.action_hint;
+          gates = cautions.map((c) => ({ role: c.role, address: c.address, ...evaluateGate(c.raw, { actionHint: hint }) }));
+          const held = gates.filter((g) => g.action !== "pass");
+          steps.push({ mode: held.length ? "block" : "allow", rule: `gate=${held.length ? "held" : "pass"} (${hint})` });
+          if (held.length) notes.push(`${held.map((g) => `${g.address}: ${g.reason}`).join("; ")} [action ${hint}${gateAction.call ? ` (${gateAction.call})` : ""}]`);
+        }
+      }
+      const reasons = [...unverifiedReasons, ...cautions.map((c) => c.reason), ...notes];
       const blocking = steps.find((s) => s.mode === "block");
       records.push({
         ...record,
@@ -399,6 +453,7 @@ export function createGate(options: GateOptions): Gate {
         reason: reasons.join("; ") || record.reason,
         action: blocking ? "block" : "send",
         rule: blocking ? blocking.rule : steps.map((s) => s.rule).join(" + "),
+        ...(gates ? { gate: gates, gate_action: gateAction } : {}),
       });
     });
     return finish(records);
@@ -413,9 +468,13 @@ export function createGate(options: GateOptions): Gate {
       reason = `SafeToCall gate: ${first ? `${first.situation} (${first.rule}): ${first.reason}` : "nothing was decided"}`;
     } else {
       const checked = records.filter((r) => r.situation === "no_flags_found").length;
-      const passedOther = records.filter((r) => r.situation !== "no_flags_found");
+      const gated = records.filter((r) => r.situation === "caution" && r.gate);
+      const passedOther = records.filter((r) => r.situation !== "no_flags_found" && !(r.situation === "caution" && r.gate));
       reason =
         `SafeToCall gate: no flags found on ${checked} checked call(s)` +
+        (gated.length
+          ? `; caution passed by the gate rules on ${gated.length} call(s) (${gated.map((r) => r.rule).join(", ")}): no trap, change risk or material gap`
+          : "") +
         (passedOther.length ? `; passed without a check: ${passedOther.map((r) => `${r.situation} (${r.rule})`).join(", ")}` : "") +
         "; read not_checked in the records";
     }

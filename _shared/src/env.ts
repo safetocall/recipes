@@ -4,7 +4,11 @@
  *
  *   SAFETOCALL_API_KEY        free developer key (stc_free_..., POST https://safetocall.xyz/v1/keys/free) or a
  *                             check-pack key. Without it: the free, rate-limited MCP route (condensed answer).
- *   STC_ON_CAUTION            block (default) | allow
+ *   STC_STRICT                false (default): a caution is decided by the gate rules (approved when it carries no
+ *                             trap, change risk or material gap for the call's action); true: STC_ON_CAUTION decides
+ *                             every caution (the 0.1.0 behavior)
+ *   STC_GATE_ACTION           auto (default: read from each call's calldata) | exposure (every call)
+ *   STC_ON_CAUTION            block (default) | allow      (allow approves every caution, in both modes)
  *   STC_ON_ERROR              block (default) | allow      (allow = fail open; written in every record)
  *   STC_ON_UNSUPPORTED_CHAIN  block (default) | allow
  *   STC_ON_SELF_CALL          block (default) | allow
@@ -25,6 +29,14 @@ function mode(env: EnvLike, name: string): Mode | undefined {
   if (!v) return undefined;
   if (v !== "block" && v !== "allow") throw new Error(`${name} must be "block" or "allow"`);
   return v;
+}
+
+function bool(env: EnvLike, name: string): boolean | undefined {
+  const v = env[name]?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v === "true" || v === "1") return true;
+  if (v === "false" || v === "0") return false;
+  throw new Error(`${name} must be true or false`);
 }
 
 function int(env: EnvLike, name: string, min: number, max: number): number | undefined {
@@ -54,6 +66,13 @@ export function rpcGetCode(url: string, fetchImpl: typeof fetch = globalThis.fet
   };
 }
 
+function gateAction(env: EnvLike): "auto" | "exposure" | undefined {
+  const v = env.STC_GATE_ACTION?.trim().toLowerCase();
+  if (!v) return undefined;
+  if (v !== "auto" && v !== "exposure") throw new Error('STC_GATE_ACTION must be "auto" or "exposure"');
+  return v;
+}
+
 export function gateOptionsFromEnv(env: EnvLike, client: string, extra: { fetch?: typeof fetch } = {}): GateOptions {
   const apiKey = env.SAFETOCALL_API_KEY?.trim() || undefined;
   const apiUrl = env.STC_API_URL?.trim() || undefined;
@@ -77,6 +96,8 @@ export function gateOptionsFromEnv(env: EnvLike, client: string, extra: { fetch?
     ...(apiUrl ? { apiUrl } : {}),
     ...(extra.fetch ? { fetch: extra.fetch } : {}),
     onCaution: mode(env, "STC_ON_CAUTION"),
+    strict: bool(env, "STC_STRICT"),
+    gateAction: gateAction(env),
     onError: mode(env, "STC_ON_ERROR"),
     onUnsupportedChain: mode(env, "STC_ON_UNSUPPORTED_CHAIN"),
     onSelfCall: mode(env, "STC_ON_SELF_CALL"),

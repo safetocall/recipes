@@ -7,6 +7,7 @@
   review_and_cosign with the real check_contract and a stubbed transport: allow -> sign,
   ask_human / block -> refuse (a co-signer has nobody to ask);
 - stop / caution / no_flags_found / timeout / partial answers;
+- caution: the gate rules (default) for a oneshot vs an exposure action, the exact-approval rule, strict=True;
 - send_record() is a safetocall-send/0.1 record.
 
 Run from the recipe folder:  python -m unittest discover -s tests -v
@@ -116,7 +117,7 @@ class FreeKey(unittest.TestCase):
 
 
 class Rules(unittest.TestCase):
-    """stop / caution / no_flags_found / timeout / partial, default policy (refuse caution)."""
+    """stop / caution / no_flags_found / timeout / partial, default policy (caution: the gate rules)."""
 
     def decide(self, spec, policy=None):
         post, _ = transport({TARGET: spec})
@@ -129,14 +130,20 @@ class Rules(unittest.TestCase):
         self.assertFalse(d.sign)
         self.assertEqual(send_record(d)["situation"], "stop")
 
-    def test_caution_refuses_by_default_signs_when_set(self):
+    def test_caution_without_texts_refuses_strict_keeps_010_signs_when_set(self):
         a = {"answer": {"verdict": "caution", "reason": "single key", "not_checked": NC}}
-        d = self.decide(a)
+        d = self.decide(a)                         # default: the gate rules; no texts listed -> held
         self.assertFalse(d.sign)
+        self.assertEqual(send_record(d)["rule"], "gate=held (oneshot)")
+        self.assertEqual(d.gate[0]["triggers"][0]["code"], "signals_not_listed")
+        d = self.decide(a, GuardPolicy(api_key=TEST_KEY, strict=True))
+        self.assertFalse(d.sign)
+        self.assertEqual(d.reason, "refused: verdict caution and sign_on_caution=False")
         self.assertEqual(send_record(d)["rule"], "sign_on_caution=False")
         d = self.decide(a, GuardPolicy(api_key=TEST_KEY, sign_on_caution=True))
         self.assertTrue(d.sign)
         self.assertEqual(send_record(d)["action"], "send")
+        self.assertEqual(send_record(d)["rule"], "sign_on_caution=True")
 
     def test_no_flags_signs(self):
         d = self.decide({"answer": {"verdict": "no_flags_found", "reason": "x", "not_checked": NC}})
@@ -158,6 +165,89 @@ class Rules(unittest.TestCase):
             self.assertTrue(r["not_checked"])
             if spec.get("answer", {}).get("complete") is False:
                 self.assertTrue(all(v["complete"] is not True for v in r["verdicts"]), r["verdicts"])
+
+
+SPENDER = "0x4444444444444444444444444444444444444444"
+STANDING = {"verdict": "caution", "reason": "upgrade authority is a single key", "not_checked": NC,
+            "verdict_signals": ["upgrade authority 0x5555555555555555555555555555555555555555 ends in a single key"]}
+CHANGE = {"verdict": "caution", "reason": "code changed recently", "not_checked": NC,
+          "verdict_signals": ["code changed 3.0 h ago (implementation 0x6666666666666666666666666666666666666666)"]}
+
+
+def approve_data(amount):
+    return "0x095ea7b3" + "0" * 24 + SPENDER[2:] + format(amount, "064x")
+
+
+class GateRules(unittest.TestCase):
+    """The caution decision with the gate rules: oneshot vs exposure, read from the calldata."""
+
+    def decide(self, answer, data="0x", policy=None):
+        post, seen = transport({"*": {"answer": answer}})
+        with mock.patch.object(guard.requests, "post", post):
+            d = review_and_cosign(privy_request({"to": TARGET, "chain_id": 8453, "data": data}), GUARD_KEY,
+                                  policy or GuardPolicy(api_key=TEST_KEY))
+        return d
+
+    def test_vendored_rules(self):
+        import safetocall_gate
+        self.assertEqual(safetocall_gate.GATE_VERSION, "gate/0.2")
+        self.assertEqual(safetocall_gate.ACTION_HINTS, ("oneshot", "exposure"))
+
+    def test_oneshot_standing_fact_signs(self):
+        for data in ("0x", "0xa9059cbb" + "0" * 24 + "77" * 20 + format(5, "064x"), "0x3593564c" + "00" * 64):
+            d = self.decide(STANDING, data)
+            self.assertTrue(d.sign, (data[:10], d.reason))
+            r = send_record(d, privy_request({"to": TARGET, "chain_id": 8453, "data": data}))
+            self.assertEqual((r["situation"], r["rule"], r["action"]), ("caution", "gate=pass (oneshot)", "send"))
+            self.assertEqual(r["gate"][0]["action_hint"], "oneshot")
+            self.assertEqual(decision_record(d)["gate"][0]["action"], "pass")
+
+    def test_exposure_unlimited_approve_refused(self):
+        d = self.decide(STANDING, approve_data(2 ** 256 - 1))
+        self.assertFalse(d.sign)
+        self.assertEqual(d.rule, "gate=held (exposure)")
+        self.assertEqual(d.gate_action["call"], "approve")
+        self.assertIn("long exposure", d.reason)
+        self.assertEqual([g["role"] for g in d.gate], ["to", "spender"])
+        r = send_record(d)
+        self.assertEqual((r["situation"], r["rule"], r["action"]), ("caution", "gate=held (exposure)", "block"))
+        self.assertEqual(r["gate"][0]["trigger_codes"], ["single_key_authority"])
+
+    def test_exposure_calls(self):
+        for data in ("0xa22cb465" + "0" * 24 + SPENDER[2:] + format(1, "064x"),       # setApprovalForAll(true)
+                     "0x6e553f65" + format(10 ** 6, "064x") + "0" * 24 + "11" * 20,    # ERC-4626 deposit
+                     "0x5c19a95c" + "0" * 24 + SPENDER[2:]):                           # delegate
+            d = self.decide(STANDING, data)
+            self.assertFalse(d.sign, data[:10])
+            self.assertEqual(d.gate_action["action_hint"], "exposure", data[:10])
+
+    def test_exact_approval_counts_as_oneshot(self):
+        pol = GuardPolicy(api_key=TEST_KEY, approval_need=lambda tx: 10 ** 6)
+        d = self.decide(STANDING, approve_data(10 ** 6), pol)
+        self.assertTrue(d.sign, d.reason)
+        self.assertTrue(d.gate_action["why"].startswith("exact approval"))
+        self.assertFalse(self.decide(STANDING, approve_data(10 ** 6 + 1), pol).sign)
+        self.assertFalse(self.decide(STANDING, approve_data(10 ** 6)).sign)             # need not given
+        boom = GuardPolicy(api_key=TEST_KEY, approval_need=lambda tx: 1 / 0)
+        self.assertFalse(self.decide(STANDING, approve_data(10 ** 6), boom).sign)       # error = not given
+        self.assertTrue(self.decide(STANDING, approve_data(0)).sign)                    # revoke = oneshot
+
+    def test_change_risk_refused_for_every_action(self):
+        d = self.decide(CHANGE)
+        self.assertFalse(d.sign)
+        self.assertEqual(d.rule, "gate=held (oneshot)")
+        self.assertEqual(d.gate[0]["triggers"][0]["code"], "code_changed_24h")
+
+    def test_strict_gate_action_and_bad_value(self):
+        d = self.decide(STANDING, policy=GuardPolicy(api_key=TEST_KEY, strict=True))
+        self.assertFalse(d.sign)
+        self.assertEqual(send_record(d)["rule"], "sign_on_caution=False")
+        d = self.decide(STANDING, policy=GuardPolicy(api_key=TEST_KEY, gate_action="exposure"))
+        self.assertFalse(d.sign)
+        self.assertEqual(d.rule, "gate=held (exposure)")
+        d = self.decide(STANDING, policy=GuardPolicy(api_key=TEST_KEY, gate_action="oneshot"))
+        self.assertFalse(d.sign)
+        self.assertIn("gate_action must be", d.reason)
 
 
 @unittest.skipUnless(os.path.exists(VECTORS), "pre-send-guard vectors not next to recipes_1213")
