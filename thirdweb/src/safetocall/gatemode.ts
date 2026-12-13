@@ -8,7 +8,7 @@
  *          gate relies on (ask a human or wait)
  *   pass   none of these; the standing facts the answer lists (for example "a single key can upgrade") are in `info`
  *
- * Port of safetocall.gate (Python package `safetocall`; the same file runs on the server), version gate/0.4.
+ * Port of safetocall.gate (Python package `safetocall`; the same file runs on the server), version gate/0.5.
  * The rule tables below are GENERATED from that Python module: do not edit them by hand. A signal no rule knows
  * holds (fail closed). Works on the full answer and on a text-only answer; a condensed free answer (signal count
  * only) holds unless it carries the server's own `gate` (asked with mode=gate).
@@ -21,12 +21,14 @@
  * `inferAction(calldata, {need, to, chainId})` and `inferActionTyped(typedData, {need})` read the hint from what is
  * about to be sent or signed. The calls inside a known batch (Multicall3, Safe MultiSend / execTransaction,
  * smart-account execute / executeBatch, ERC-7579 execute, multicall(bytes[]), the Universal Router's command list) are
- * read one by one: one exposure call makes the batch exposure. A delegatecall is read only when it goes to the chain's
- * official Safe MultiSend; any other delegatecall, a router command not read, and anything not readable, counts as
- * exposure. `readCalls(...)` lists the calls inside a batch so that a send wrapper can check them like `to`.
+ * read one by one: one exposure call makes the batch exposure. A delegatecall is read when it goes to the chain's
+ * official Safe MultiSend, and the Universal Router's commands when the call goes to an official Universal Router
+ * deployment of the chain (both need `to` and `chainId`); any other delegatecall, a router call elsewhere, a router
+ * command not read, and anything not readable, counts as exposure. `readCalls(...)` lists the calls inside a batch so
+ * that a send wrapper can check them like `to`.
  */
 
-export const GATE_VERSION = "gate/0.4";
+export const GATE_VERSION = "gate/0.5";
 export type GateAction = "pass" | "hold" | "block";
 export type GateCategory = "TRAP" | "CHANGE" | "STATIC" | "UNKNOWN-COVERAGE" | "SERVER";
 
@@ -541,6 +543,130 @@ for (const [idx, chains] of SAFE_MULTISEND_CHAINS) {
   const set = new Set(idx.map((i) => SAFE_MULTISEND[i]));
   for (const c of chains) MULTISEND_ON.set(c, set);
 }
+// ---- GENERATED from gatemode._UR_DEPLOYMENTS (Uniswap/sdks @ 6ce51181143c, universal-router-sdk CHAIN_CONFIGS):
+// the Universal Router's commands are read when `to` is one of these on the chain
+const UR_DEPLOYMENTS: ReadonlyArray<readonly [number, string]> = [
+  [1, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [1, "0x66a9893cc07d91d95644aedd05d03f95e1dba8af"],
+  [1, "0x4c82d1fbfe28c977cbb58d8c7ff8fcf9f70a2cca"],
+  [1, "0x23617e59a5925b2a4bf75d73ff6711cd0b29de85"],
+  [1, "0xab863e752bf67d8dcdd929eaae9be9dc83fb3bbb"],
+  [5, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [5, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [11155111, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [11155111, "0x3a9d48ab9751398bbfa63ad67599bb04e4bdf98b"],
+  [11155111, "0x7dfd4f31be6814d2906bde155c3e1b146eac1468"],
+  [11155111, "0x7e4f6c5e954da5c61b3423d81e2277431ac043f3"],
+  [11155111, "0x5093f1cded83d99ffed6602da6260672ae16787c"],
+  [137, "0xec7be89e9d109e7e3fec59c222cf297125fefda2"],
+  [137, "0x1095692a6237d83c6a72f3f5efedb9a670c49223"],
+  [137, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [137, "0xdc264714f68d84cf29bc605589405e78bdbe7c9f"],
+  [80001, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [80001, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [10, "0xcb1355ff08ab38bbce60111f1bb2b784be25d7e8"],
+  [10, "0x851116d9223fabed8e56c0e6b8ad0c31d98b3507"],
+  [10, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [10, "0xc09255d86db563cbc11c2fcf4a0c512e160111b4"],
+  [420, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [420, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [42161, "0x5e325eda8064b456f4781070c0738d849c824258"],
+  [42161, "0xa51afafe0263b40edaef0df8781ea9aa03e381a3"],
+  [42161, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [42161, "0x2d01411773c8c24805306e89a41f7855c3c4fe65"],
+  [421613, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [421613, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [42220, "0x643770e279d5d0733f21d6dc03a8efbabf3255b4"],
+  [42220, "0xcb695bc5d3aa22cad1e6df07801b061a05a0233a"],
+  [42220, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [42220, "0xe2023f3fa515cf070e07fd9d51c1d236e07843f4"],
+  [44787, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [44787, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [56, "0x4dae2f939acf50408e13d58534ff8c2776d45265"],
+  [56, "0x1906c1d672b88cd1b9ac7593301ca990f94eae07"],
+  [56, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [56, "0xdc264714f68d84cf29bc605589405e78bdbe7c9f"],
+  [43114, "0x4dae2f939acf50408e13d58534ff8c2776d45265"],
+  [43114, "0x94b75331ae8d42c1b61065089b7d48fe14aa73b7"],
+  [43114, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [43114, "0x661e93cca42afacb172121ef892830ca3b70f08d"],
+  [84531, "0xd0872d928672ae2ff74bdb2f5130ac12229cafaf"],
+  [84531, "0xd0872d928672ae2ff74bdb2f5130ac12229cafaf"],
+  [8453, "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad"],
+  [8453, "0x6ff5693b99212da76ad316178a184ab56d299b43"],
+  [8453, "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7"],
+  [8453, "0xd6145b2d3f379919e8cdeda7b97e37c4b2ca9c40"],
+  [8453, "0xbe2257d1aafbe6b73f67a9ac971c2f0b344bb3c5"],
+  [81457, "0x643770e279d5d0733f21d6dc03a8efbabf3255b4"],
+  [81457, "0xeabbcb3e8e415306207ef514f660a3f820025be3"],
+  [81457, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [81457, "0x661e93cca42afacb172121ef892830ca3b70f08d"],
+  [7777777, "0x2986d9721a49838ab4297b695858af7f17f38014"],
+  [7777777, "0x3315ef7ca28db74abadc6c44570efdf06b04b020"],
+  [7777777, "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7"],
+  [7777777, "0xf025e0fe9e331a0ef05c2ad3c4e9c64b625cda6f"],
+  [324, "0x28731bcc616b5f51dd52cf2e4df0e78dd1136c06"],
+  [324, "0x28731bcc616b5f51dd52cf2e4df0e78dd1136c06"],
+  [480, "0x7a250d5630b4cf539739df2c5dacb4c659f2488d"],
+  [480, "0x8ac7bee993bb44dab564ea4bc9ea67bf9eb5e743"],
+  [480, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [480, "0xf025e0fe9e331a0ef05c2ad3c4e9c64b625cda6f"],
+  [1301, "0x8909dc15e40173ff4699343b6eb8132c65e18ec6"],
+  [1301, "0xf70536b3bcc1bd1a972dc186a2cf84cc6da6be5d"],
+  [1301, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [1301, "0xdf38f24fe153761634be942f9d859f3dba857e95"],
+  [130, "0x4d73a4411ca1c660035e4aecc8270e5dddec8c17"],
+  [130, "0xef740bf23acae26f6492b10de645d6b98dc8eaf3"],
+  [130, "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7"],
+  [130, "0xd1b797d92d87b688193a2b976efc8d577d204343"],
+  [10143, "0x3ae6d8a282d67893e17aa70ebffb33ee5aa65893"],
+  [10143, "0x3ae6d8a282d67893e17aa70ebffb33ee5aa65893"],
+  [84532, "0x492e6456d9528771018deb9e87ef7750ef184104"],
+  [84532, "0x492e6456d9528771018deb9e87ef7750ef184104"],
+  [84532, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [84532, "0x8702463e73f74d0b6765abceb314ef07acb92650"],
+  [1868, "0x0e2850543f69f678257266e0907ff9a58b3f13de"],
+  [1868, "0x0e2850543f69f678257266e0907ff9a58b3f13de"],
+  [1868, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [1868, "0x661e93cca42afacb172121ef892830ca3b70f08d"],
+  [143, "0x0d97dc33264bfc1c226207428a79b26757fb9dc3"],
+  [143, "0x0d97dc33264bfc1c226207428a79b26757fb9dc3"],
+  [143, "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7"],
+  [143, "0xa6ce4f10d83dbddac17e68e1837ca9ce6a1b596e"],
+  [59144, "0x661e93cca42afacb172121ef892830ca3b70f08d"],
+  [59144, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [59144, "0xdc264714f68d84cf29bc605589405e78bdbe7c9f"],
+  [4217, "0x1febb76be10aaf3a1402f04e8e835f2c382f7914"],
+  [4217, "0xfdf682f51fe81aa4898f0ae2163d8a55c127fbc7"],
+  [4217, "0x182a927119d56008d921126764bf884221b10f59"],
+  [4326, "0x48fd03529d2a91be835f07f6b72f53b4aad6093d"],
+  [4326, "0xaedd1cf4c14e833140a61e9c0d2b73a64795c823"],
+  [5042, "0x4fca4a51ab4f23a7447b3284fbd7d73289a89fb1"],
+  [5042, "0x8702463e73f74d0b6765abceb314ef07acb92650"],
+  [4663, "0x8876789976decbfcbbbe364623c63652db8c0904"],
+  [4663, "0x204faca1764b154221e35c0d20abb3c525710498"],
+  [57073, "0x112908dac86e20e7241b0927479ea3bf935d1fa0"],
+  [57073, "0x661e93cca42afacb172121ef892830ca3b70f08d"],
+  [57073, "0x315e413a11ab0df498ef83873012430ca36638ae"],
+  [99901, "0xa13f7611115752deb2b13813bdde16a5073e4b45"],
+  [99901, "0x1b341fdd55d56f8e08409a2c25ddfad93eb03c1a"],
+  [196, "0x5507749f2c558bb3e162c6e90c314c092e7372ff"],
+  [196, "0x8b844f885672f333bc0042cb669255f93a4c1e6b"],
+  [196, "0x1cd182c94fcf42277b80dbb9060f88024809e61e"],
+];
+const UR_ON = new Map<number, Set<string>>();
+for (const [c, a] of UR_DEPLOYMENTS) {
+  if (!UR_ON.has(c)) UR_ON.set(c, new Set());
+  UR_ON.get(c)!.add(a);
+}
+
+/** null when `to` is an official Universal Router deployment on `chain`; else why its commands are not read. */
+function urUnread(to: string | null, chain: number | null): string | null {
+  if (chain === null) return "Universal Router execute with no chain id given";
+  if (to === null) return "Universal Router execute with no destination address given";
+  if (!(UR_ON.get(chain)?.has(to) ?? false)) return `Universal Router execute sent to ${to}, which is not an official Universal Router deployment on chain ${chain}`;
+  return null;
+}
 
 /** The 32-byte word at byte position pos of hex p, or null past the end. */
 function wordAt(p: string, pos: number): bigint | null {
@@ -687,7 +813,7 @@ function permitCall(t: number, inp: string | null): string | null {
   return UR_PERMIT[t] + "0".repeat(64) + hex64(o0 + 32n) + hex64(o1 + 32n) + inp.slice(128);
 }
 
-type Leaf = [string, string, string | null, "call" | "delegate"];
+type Leaf = [string, string, string | null, "call" | "delegate" | "unread"];
 interface ReadState {
   leaves: Leaf[];
   via: [string, string, string][];
@@ -746,6 +872,18 @@ function leaves(h: string, depth: number, where: string, selfTo: string | null, 
   }
   const [name, layout, a, b] = spec;
   const here = where ? `${where} > ${name}` : name;
+  const unread = layout === "ur" ? urUnread(selfTo, chain) : null;
+  if (unread !== null) {
+    // the selector elsewhere: one call, not read
+    if (st.leaves.length + st.via.length >= MAX_CALLS) {
+      st.why = `more than ${MAX_CALLS} calls in one transaction`;
+      st.where = here;
+      return false;
+    }
+    st.bad.push(mkHint("exposure", here, `${unread}: its commands are not read, counted as long exposure`));
+    st.leaves.push([h, here, selfTo, "unread"]);
+    return true;
+  }
   if (depth >= MAX_DEPTH) {
     st.why = "batches nested too deep to read";
     st.where = here;
@@ -845,6 +983,15 @@ function single(h: string, need: bigint | null): ActionInference {
  * MultiSend or a router command not read decides first, then the first exposure call. The need applies only when the
  * batch holds at most one approval by amount (with several, which approval it is for is not known). */
 function batch(h: string, need: bigint | null, to: string | null, chain: number | null): [ActionInference, CallReading] {
+  const [name, layout] = BATCH_CALLS[h.slice(0, 8)];
+  const unread = layout === "ur" ? urUnread(to, chain) : null;
+  if (unread !== null) {
+    // not read: one call to check as `to`
+    return [
+      mkHint("exposure", name, `${unread}: its commands are not read, counted as long exposure`),
+      { batch: false, complete: true, why: `not read as a batch: ${unread}`, calls: [] },
+    ];
+  }
   const st: ReadState = { leaves: [], via: [], bad: [], ur: null, why: null, where: null };
   if (!leaves(h, 0, "", to, chain, st)) {
     return [
@@ -864,6 +1011,9 @@ function batch(h: string, need: bigint | null, to: string | null, chain: number 
     if (kind === "delegate") {
       hint = "exposure";
       path = `${where} > delegatecall`;
+    } else if (kind === "unread") {
+      hint = "exposure";
+      path = `${where} (commands not read)`;
     } else {
       const r = single(x, use);
       hint = r.action_hint;
@@ -879,7 +1029,7 @@ function batch(h: string, need: bigint | null, to: string | null, chain: number 
   if (first === null) {
     const parts = found.length || st.ur === null ? [`${found.length} call(s)`] : [];
     if (st.ur !== null) parts.push(`${st.ur} Universal Router command(s)`);
-    first = mkHint("oneshot", BATCH_CALLS[h.slice(0, 8)][0], `batch of ${parts.join(" and ")} read: none leaves a standing approval, deposit or delegation`);
+    first = mkHint("oneshot", name, `batch of ${parts.join(" and ")} read: none leaves a standing approval, deposit or delegation`);
   }
   // batch contracts inside the batch: the transaction's own hint
   for (const [x, where, tgt] of st.via) calls.push({ to: tgt, data: `0x${x}`, action_hint: first.action_hint, call: where });
@@ -910,7 +1060,7 @@ export function inferAction(data: unknown, opts: InferOptions = {}): ActionInfer
 }
 
 /** The calls inside a batch, for a send wrapper to check like the transaction's own `to`. Not a batch: batch false,
- * calls []. complete false: the batch could not be read, so its calls cannot be checked. Never throws. */
+ * calls [] (also a Universal Router call that is not read: it is checked as the transaction's `to`). complete false: the batch could not be read, so its calls cannot be checked. Never throws. */
 export function readCalls(data: unknown, opts: InferOptions = {}): CallReading {
   const [h, t, c, early] = argsOf(data, opts);
   if (!early && h.length >= 8 && BATCH_CALLS[h.slice(0, 8)]) return batch(h, needOf(opts.need), t, c)[1];

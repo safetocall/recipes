@@ -88,16 +88,22 @@ These are the shared rules (stop always refuses; caution follows the gate rules;
 ## What is checked / not checked
 
 Checked: the transaction's `to`; the spender / operator / token in `approve`, `increaseAllowance`, ERC-2612 and DAI
-`permit`, `setApprovalForAll`, Permit2 `approve` / `permit`. SafeToCall receives the chain id and the address,
-nothing else.
+`permit`, `setApprovalForAll`, Permit2 `approve` / `permit`; inside a batch the rules read (Multicall3, `multicall`,
+a Safe transaction to the chain's official MultiSend, a Universal Router at an official deployment), every distinct
+target and spender of the calls inside (0.5: a stop or no answer inside refuses, a caution inside follows the
+caution rule; see the main README). SafeToCall receives the chain id and the address, nothing else.
 
-Not checked: logic bugs and the rest of each answer's `not_checked` (not an audit); router, multicall or swap
-calldata beyond `to`; the recipient of a transfer; typed-data signatures and messages (the guard allows
+Not checked: logic bugs and the rest of each answer's `not_checked` (not an audit); the pools and tokens a swap
+names and the contracts a target calls on its own; the calls inside a batch format the rules do not read (the
+transaction then counts as exposure); the recipient of a transfer; typed-data signatures and messages (the guard allows
 `eth_signTransaction` by default); phishing sites and stolen keys.
 
 ## Limits
 
 - Free key: 100 checks a day (cached answer 1, fresh 2.5), 10 calls a minute; past that the guard refuses.
+- Calls inside a batch: one more check per distinct address inside, at most 8 per transaction (more refuses before
+  any check). They run in parallel with the other checks, within `max_wait_s`; `precheck(chain_id, tx, policy)`
+  warms them too.
 - With a key, an answer for a contract nobody asked about recently can take up to ~25 s, longer than `max_wait_s`:
   the guard refuses. Call `precheck()` while the agent plans, so the sign-time call meets a finished answer.
 - Privy accepted an exact replay of an already-signed request until its `privy-request-expiry` (measured 12-11).

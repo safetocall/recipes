@@ -8,6 +8,9 @@
   ask_human / block -> refuse (a co-signer has nobody to ask);
 - stop / caution / no_flags_found / timeout / partial answers;
 - caution: the gate rules (default) for a oneshot vs an exposure action, the exact-approval rule, strict=True;
+- gate/0.5: a Universal Router call is read at an official deployment of its chain (elsewhere: exposure);
+  the addresses inside a batch are checked like `to` (a stop or no answer refuses; a caution follows the same
+  rule; at most 8);
 - send_record() is a safetocall-send/0.1 record.
 
 Run from the recipe folder:  python -m unittest discover -s tests -v
@@ -32,6 +35,7 @@ VECTORS = os.path.join(HERE, "..", "..", "..", "pre-send-guard", "vectors", "vec
 WALLET_URL = "https://api.privy.io/v1/wallets/testwallet0/rpc"
 TEST_KEY = "stc_free_" + "T" * 43          # test value, not a real key
 TARGET = "0x2222222222222222222222222222222222222222"
+BASE_UR = "0x6ff5693b99212da76ad316178a184ab56d299b43"   # Universal Router 2.0 on Base (Uniswap's published list)
 NC = ["business logic (this is not an audit)"]
 GUARD_KEY = ec.generate_private_key(ec.SECP256R1())
 
@@ -181,7 +185,8 @@ def approve_data(amount):
 def ur_swap_data():
     """A Universal Router swap: execute(bytes commands, bytes[] inputs, uint256 deadline) with one command,
     V3_SWAP_EXACT_IN (0x00), input abi.encode(recipient, amountIn, amountOutMin, path, payerIsUser). The gate
-    rules read the command list (gate/0.4): a swap command is oneshot."""
+    rules read the command list (gate/0.4): a swap command is oneshot, when the call goes to an official Universal
+    Router deployment of the chain (gate/0.5: BASE_UR on Base; elsewhere the call is exposure)."""
     w = lambda n: format(n, "064x")  # noqa: E731
     path = "33" * 20 + "0001f4" + "88" * 20                     # tokenIn, fee 500, tokenOut (43 bytes)
     swap = "0" * 24 + "55" * 20 + w(10 ** 6) + w(1) + w(5 * 32) + w(1) + w(len(path) // 2) + path.ljust(128, "0")
@@ -193,28 +198,40 @@ def ur_swap_data():
 class GateRules(unittest.TestCase):
     """The caution decision with the gate rules: oneshot vs exposure, read from the calldata."""
 
-    def decide(self, answer, data="0x", policy=None):
+    def decide(self, answer, data="0x", policy=None, to=TARGET):
         post, seen = transport({"*": {"answer": answer}})
         with mock.patch.object(guard.requests, "post", post):
-            d = review_and_cosign(privy_request({"to": TARGET, "chain_id": 8453, "data": data}), GUARD_KEY,
+            d = review_and_cosign(privy_request({"to": to, "chain_id": 8453, "data": data}), GUARD_KEY,
                                   policy or GuardPolicy(api_key=TEST_KEY))
         return d
 
     def test_vendored_rules(self):
         import safetocall_gate
-        self.assertEqual(safetocall_gate.GATE_VERSION, "gate/0.4")
+        self.assertEqual(safetocall_gate.GATE_VERSION, "gate/0.5")
         self.assertEqual(safetocall_gate.ACTION_HINTS, ("oneshot", "exposure"))
 
     def test_oneshot_standing_fact_signs(self):
         for data in ("0x", "0xa9059cbb" + "0" * 24 + "77" * 20 + format(5, "064x"), ur_swap_data()):
-            d = self.decide(STANDING, data)
+            to = BASE_UR if data.startswith("0x3593564c") else TARGET
+            d = self.decide(STANDING, data, to=to)
             self.assertTrue(d.sign, (data[:10], d.reason))
-            r = send_record(d, privy_request({"to": TARGET, "chain_id": 8453, "data": data}))
+            r = send_record(d, privy_request({"to": to, "chain_id": 8453, "data": data}))
             self.assertEqual((r["situation"], r["rule"], r["action"]), ("caution", "gate=pass (oneshot)", "send"))
             self.assertEqual(r["gate"][0]["action_hint"], "oneshot")
             self.assertEqual(decision_record(d)["gate"][0]["action"], "pass")
         self.assertIn("1 Universal Router command(s) read", guard.gate_action_of(
-            {"to": TARGET, "chain_id": 8453, "data": ur_swap_data()}, GuardPolicy(api_key=TEST_KEY))["why"])
+            {"to": BASE_UR, "chain_id": 8453, "data": ur_swap_data()}, GuardPolicy(api_key=TEST_KEY))["why"])
+
+    def test_router_elsewhere_or_on_another_chain_is_exposure(self):
+        """gate/0.5: the commands are read at an official deployment of the transaction's chain; elsewhere the
+        call is exposure."""
+        d = self.decide(STANDING, ur_swap_data(), to=TARGET)
+        self.assertFalse(d.sign)
+        self.assertEqual(d.rule, "gate=held (exposure)")
+        self.assertIn("not an official Universal Router deployment on chain 8453", d.gate_action["why"])
+        why = guard.gate_action_of({"to": BASE_UR, "chain_id": 1, "data": ur_swap_data()},
+                                   GuardPolicy(api_key=TEST_KEY))["why"]
+        self.assertIn("on chain 1:", why)
 
     def test_exposure_unlimited_approve_refused(self):
         d = self.decide(STANDING, approve_data(2 ** 256 - 1))
@@ -262,6 +279,161 @@ class GateRules(unittest.TestCase):
         d = self.decide(STANDING, policy=GuardPolicy(api_key=TEST_KEY, gate_action="oneshot"))
         self.assertFalse(d.sign)
         self.assertIn("gate_action must be", d.reason)
+
+
+MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11"
+TOKEN = "0x3333333333333333333333333333333333333333"
+PERSON = "0x5555555555555555555555555555555555555555"
+NO_FLAGS = {"verdict": "no_flags_found", "reason": "x", "not_checked": NC}
+STOP = {"verdict": "stop", "reason": "upgraded < 24 h", "not_checked": NC}
+
+
+def _w(n):
+    return format(n, "064x")
+
+
+def _bytes(h):
+    h = h[2:] if h.startswith("0x") else h
+    return _w(len(h) // 2) + h.ljust((len(h) + 63) // 64 * 64, "0")
+
+
+def aggregate3(*calls):
+    """Multicall3 aggregate3((address target, bool allowFailure, bytes callData)[])."""
+    items = []
+    for to, data in calls:
+        items.append("0" * 24 + to[2:].lower() + _w(0) + _w(96) + _bytes(data))
+    heads, off = "", 32 * len(items)
+    for it in items:
+        heads += _w(off)
+        off += len(it) // 2
+    return "0x82ad56cb" + _w(32) + _w(len(items)) + heads + "".join(items)
+
+
+def transfer_data(to, amount=1):
+    return "0xa9059cbb" + "0" * 24 + to[2:] + _w(amount)
+
+
+def safe_exec(delegate, txs):
+    """Safe execTransaction(delegate, 0, multiSend(packed txs), operation 1 = delegatecall, ...)."""
+    packed = "".join("00" + to[2:] + _w(0) + _w((len(data) - 2) // 2) + data[2:] for to, data in txs)
+    ms = "0x8d80ff0a" + _w(32) + _bytes(packed)
+    zero = "0" * 64
+    sig = "11" * 65
+    head = ("0" * 24 + delegate[2:] + _w(0) + _w(320) + _w(1) + zero + zero + zero + zero + zero
+            + _w(320 + 32 + (len(ms) - 2 + 63) // 64 * 32))
+    return "0x6a761202" + head + _bytes(ms) + _bytes(sig)
+
+
+class InsideTheBatch(unittest.TestCase):
+    """gate/0.5: the addresses inside a batch are checked like `to`, in parallel, inside the same time budget."""
+
+    def decide(self, table, data, policy=None, to=MULTICALL3):
+        post, seen = transport(table)
+        with mock.patch.object(guard.requests, "post", post), mock.patch.object(guard.time, "sleep", lambda s: None):
+            d = review_and_cosign(privy_request({"to": to, "chain_id": 8453, "data": data}), GUARD_KEY,
+                                  policy or GuardPolicy(api_key=TEST_KEY))
+        return d, seen
+
+    def test_stop_inside_refuses_with_sign_on_caution(self):
+        d, seen = self.decide({MULTICALL3: {"answer": NO_FLAGS}, TOKEN: {"answer": NO_FLAGS},
+                               SPENDER: {"answer": STOP}},
+                              aggregate3((TOKEN, approve_data(10 ** 6))),
+                              GuardPolicy(api_key=TEST_KEY, sign_on_caution=True))
+        self.assertFalse(d.sign)
+        self.assertEqual([(x["address"], x["roles"], x["action"]) for x in d.inner],
+                         [(TOKEN, ["to"], "pass"), (SPENDER, ["spender"], "block")])
+        r = send_record(d)
+        self.assertEqual((r["situation"], r["rule"], r["action"]), ("stop", "stop (inside the batch)", "block"))
+        self.assertEqual(len(seen), 3)
+        self.assertEqual(decision_record(d)["inner"][1]["verdict"], "stop")
+
+    def test_no_answer_inside_refuses(self):
+        for spec in ({"timeout": True}, {"error": "rate_limited"}, {"error": "network"},
+                     {"answer": {"verdict": "no_flags_found", "reason": "so far", "not_checked": NC,
+                                 "complete": False, "pending": {"retry_after_s": 30}}},
+                     {"answer": {"verdict": "safe", "reason": "x", "not_checked": NC}},
+                     {"answer": {"verdict": "no_flags_found", "reason": "x", "not_checked": []}}):
+            d, _ = self.decide({MULTICALL3: {"answer": NO_FLAGS}, TOKEN: spec},
+                               aggregate3((TOKEN, transfer_data(PERSON))),
+                               GuardPolicy(api_key=TEST_KEY, sign_on_caution=True, max_wait_s=2.0))
+            self.assertFalse(d.sign, spec)
+            r = send_record(d)
+            self.assertEqual((r["situation"], r["rule"]), ("unverified", "inner check fail closed"), spec)
+            self.assertTrue(d.inner[0]["unverified"], spec)
+        d, seen = self.decide({"*": {"answer": NO_FLAGS}}, "0x82ad56cb" + _w(32))       # cut short: not read
+        self.assertFalse(d.sign)
+        self.assertIn("calls inside the batch not checked", d.reason)
+        self.assertEqual(seen, [])
+
+    def test_at_most_eight_addresses_inside(self):
+        tokens = ["0x" + format(0xa0 + i, "x") * 20 for i in range(9)]
+        d, seen = self.decide({"*": {"answer": NO_FLAGS}},
+                              aggregate3(*[(t, transfer_data(PERSON)) for t in tokens[:8]]))
+        self.assertTrue(d.sign, d.reason)
+        self.assertEqual((len(d.inner), len(seen)), (8, 9))
+        self.assertIn("and 8 inside the batch", d.reason)
+        d, seen = self.decide({"*": {"answer": NO_FLAGS}}, aggregate3(*[(t, transfer_data(PERSON)) for t in tokens]))
+        self.assertFalse(d.sign)
+        self.assertIn("batch too large to check (9 distinct addresses; at most 8)", d.reason)
+        self.assertEqual(seen, [])
+
+    def test_caution_inside_follows_the_caution_rule(self):
+        table = {MULTICALL3: {"answer": NO_FLAGS}, "*": {"answer": STANDING}}
+        d, _ = self.decide(table, aggregate3((TOKEN, approve_data(2 ** 256 - 1))))
+        self.assertFalse(d.sign)
+        self.assertEqual(d.rule, "gate=held (inside the batch)")
+        self.assertEqual([(x["address"], x["hint"], x["action"]) for x in d.inner],
+                         [(TOKEN, "exposure", "hold"), (SPENDER, "exposure", "hold")])
+        self.assertEqual(send_record(d)["situation"], "caution")
+        need = GuardPolicy(api_key=TEST_KEY, approval_need=lambda tx: 10 ** 6)
+        d, _ = self.decide(table, aggregate3((TOKEN, approve_data(10 ** 6))), need)
+        self.assertTrue(d.sign, d.reason)
+        self.assertEqual((d.rule, d.verdict), ("gate=pass (inside the batch)", "caution"))
+        self.assertEqual(send_record(d)["rule"], "gate=pass (inside the batch)")
+        d, _ = self.decide(table, aggregate3((TOKEN, approve_data(10 ** 6))),
+                           GuardPolicy(api_key=TEST_KEY, approval_need=lambda tx: 10 ** 6, strict=True))
+        self.assertFalse(d.sign)
+        self.assertEqual(send_record(d)["rule"], "sign_on_caution=False")
+        d, _ = self.decide(table, aggregate3((TOKEN, approve_data(10 ** 6))),
+                           GuardPolicy(api_key=TEST_KEY, approval_need=lambda tx: 10 ** 6, gate_action="exposure"))
+        self.assertFalse(d.sign, "gate_action=exposure: every address inside is gated as exposure")
+
+    def test_router_inside_a_batch(self):
+        table = {MULTICALL3: {"answer": NO_FLAGS}, "*": {"answer": STANDING}}
+        d, _ = self.decide(table, aggregate3((BASE_UR, ur_swap_data())))
+        self.assertTrue(d.sign, d.reason)
+        self.assertEqual([(x["address"], x["hint"]) for x in d.inner], [(BASE_UR, "oneshot")])
+        d, _ = self.decide(table, aggregate3((TARGET, ur_swap_data())))
+        self.assertFalse(d.sign)
+        self.assertEqual([(x["address"], x["hint"], x["action"]) for x in d.inner], [(TARGET, "exposure", "hold")])
+        self.assertIn("commands not read", d.inner[0]["calls"][0])
+
+    def test_nested_safe_multisend_is_unwrapped_with_the_chain_id(self):
+        safe = "0x" + "99" * 20
+        ms = "0x40a2accbd92bca938b02010e17a5b8929b49130d"   # Safe MultiSendCallOnly 1.3.0, official on Base
+        table = {"*": {"answer": NO_FLAGS}, SPENDER: {"answer": STOP}}
+        d, _ = self.decide(table, safe_exec(ms, [(TOKEN, approve_data(10 ** 6))]), to=safe)
+        self.assertFalse(d.sign)
+        self.assertEqual(send_record(d)["rule"], "stop (inside the batch)")
+        self.assertEqual([x["address"] for x in d.inner], [TOKEN, SPENDER, ms])
+        self.assertIn("Safe execTransaction > Safe multiSend > approve", d.inner[1]["calls"][0])
+        d, _ = self.decide(table, safe_exec(MULTICALL3, [(TOKEN, approve_data(10 ** 6))]), to=safe)
+        self.assertNotIn(SPENDER, [x["address"] for x in d.inner])     # another delegate: its calls are not read
+
+    def test_inner_checks_run_in_parallel(self):
+        calls = []
+
+        def slow(chain_id, address, policy, max_wait_s=None):
+            calls.append(address)
+            time.sleep(0.3)
+            return dict(NO_FLAGS), 300, 1
+        data = aggregate3(*[("0x" + format(0xa0 + i, "x") * 20, transfer_data(PERSON)) for i in range(4)])
+        t0 = time.monotonic()
+        d = review_and_cosign(privy_request({"to": MULTICALL3, "chain_id": 8453, "data": data}), GUARD_KEY,
+                              GuardPolicy(api_key=TEST_KEY), checker=slow)
+        self.assertTrue(d.sign, d.reason)
+        self.assertEqual(len(calls), 5)
+        self.assertLess(time.monotonic() - t0, 1.0)
 
 
 @unittest.skipUnless(os.path.exists(VECTORS), "pre-send-guard vectors not next to recipes_1213")

@@ -110,6 +110,9 @@ ask, so every "ask a person" case is decided by the settings above.
 - For each call inside the UserOperation: the target contract.
 - Inside `approve`, `increaseAllowance`, ERC-2612 and DAI `permit`, `setApprovalForAll`, Permit2 `approve` / `permit`:
   also the spender, operator or token.
+- Inside a batch a call makes (Multicall3, `multicall`, a Safe transaction to the chain's official MultiSend, a
+  Universal Router at an official deployment): every distinct target and spender of the calls inside, like the
+  target (0.5; see the main README).
 - Account formats read from `callData`: `execute(address,uint256,bytes)` (SimpleAccount, LightAccount, Coinbase Smart
   Wallet, Modular Account, thirdweb), `executeBatch` in its three common forms, ERC-7579 `execute(bytes32,bytes)`
   (single, batch), Kernel v2 `execute(...,uint8)`, the Safe{Wallet} 4337 module (incl. batches through the canonical
@@ -120,7 +123,8 @@ ask, so every "ask a person" case is decided by the settings above.
 
 - Not an audit: logic bugs, economic attacks and anything in each answer's `not_checked` list.
 - The recipient of a token transfer or of native value (people and wallets are not judged).
-- Contracts called deeper inside the target (a router's own calls).
+- Contracts the target calls on its own (a router's pools, a vault's strategies), and the calls inside a batch format
+  the rules do not read (the call then counts as exposure).
 - The factory and the new account on deployment; EIP-7702 delegates; account self-calls (owner, module changes).
 - Off-chain things: phishing sites, stolen keys, the app's front end.
 - Anything when no verdict came back: then the default is to deny.
@@ -135,7 +139,9 @@ your keys. Alchemy gets back `{"approved": ...}` and nothing else.
 ## Limits
 
 - Free key: 100 checks a day (a cached answer uses 1, a fresh one 2.5), 10 calls a minute. Past that SafeToCall
-  answers 429 and the webhook denies (default). A UserOperation with an approve uses 2-3 checks.
+  answers 429 and the webhook denies (default). A UserOperation with an approve uses 2-3 checks; each distinct address
+  inside a batch adds one (at most 8, more denies), so one UserOperation uses at most 16 (`STC_MAX_ADDRESSES` of its
+  own calls, default 8, plus 8 inside).
 - A contract nobody asked about in the last minutes can take up to ~25 s to check. Within `STC_TIMEOUT_MS` the
   webhook denies; the check keeps running on SafeToCall's side, so asking again after a few seconds usually meets the
   finished answer.

@@ -33,6 +33,18 @@
  *   no contract code at the target (your RPC's eth_getCode, optional) -> passes unchecked, with a note
  *   account deployment (factory / initCode)        -> not checked, noted; does not deny by itself
  *
+ * Calls inside a batch (gate/0.5): when a call is a batch the gate rules read (readCalls: Multicall3, multicall, an
+ * account execute, a Safe transaction delegatecalling the chain's official MultiSend, a Universal Router at an
+ * official deployment of the chain), every distinct target and spender of the calls inside is asked the same check,
+ * in parallel with the other checks and inside the same time budget (an address already asked is not asked again):
+ *
+ *   a stop inside                                  -> deny ("stop (inside the batch)"). No option changes this.
+ *   no answer inside (any "no verdict" case above) -> deny, whatever onError says ("inner check fail closed")
+ *   a caution inside                               -> the caution rule above, with the action hint of the calls it
+ *                                                     appears in ("exposure" when gateAction is exposure)
+ *   more than MAX_INNER_ADDRESSES (8) addresses inside, a batch that does not read, a call inside that does not
+ *   decode                                         -> deny before any check ("inner check fail closed")
+ *
  * The UserOperation is approved only when every call passes. One safetocall-send/0.1 record per call (and per
  * problem) is returned for your log; with an API key each record holds the full signed answers (psch.checks[].raw).
  * Nothing here signs, sends or sponsors anything.
@@ -41,12 +53,15 @@ import { audit, Guard, normalizeRequest, targetsOf, type Check as PschCheck, typ
 import { ProviderTimeout, SafeToCallProvider, type CheckOptions, type Provider } from "./psch/providers.ts";
 import { SafeToCallHttpProvider } from "./http-provider.ts";
 import type { AccountCall } from "./userop.ts";
-import { evaluateGate, inferAction, type ActionInference, type GateResult as RulesResult } from "./gatemode.ts";
+import { evaluateGate, inferAction, readCalls, type ActionHint, type ActionInference, type GateResult as RulesResult } from "./gatemode.ts";
+import { decode as decodeRoles } from "./psch/calldata.ts";
 
 export const SEND_RECORD_SCHEMA = "safetocall-send/0.1";
 export const SUPPORTED_CHAIN_IDS: readonly number[] = Object.freeze([1, 8453, 42161, 10, 137, 56]);
 export const DEFAULT_TIMEOUT_MS = 8000;
 export const DEFAULT_MAX_ADDRESSES = 8;
+/** Most distinct addresses inside the batches of one UserOperation (gate/0.5); more = denied. */
+export const MAX_INNER_ADDRESSES = 8;
 
 export type Mode = "block" | "allow";
 
@@ -119,6 +134,29 @@ export interface SendRecord {
   gate?: Array<RulesResult & { role: string; address: string }>;
   /** Gate rules only: the action used (oneshot | exposure) and where it was read from. */
   gate_action?: ActionInference;
+  /** gate/0.5: the addresses inside a known batch this call makes, each checked like `to` (see InnerRecord). */
+  inner?: InnerRecord[];
+}
+
+/** One distinct target or spender inside a known batch (Multicall3, multicall, Safe MultiSend, Universal Router ...).
+ * It is asked the same check as `to`, in parallel and inside the same time budget. A stop denies; no answer, an error,
+ * a timeout or a partial answer denies whatever onError says (fail closed); a caution follows the same caution rule
+ * as `to`, with the action hint of the calls it appears in. */
+export interface InnerRecord {
+  /** Lower case. */
+  address: string;
+  /** The strictest action hint of the calls it appears in ("exposure" when gateAction is exposure). */
+  hint: ActionHint;
+  /** "to" (a call target), "spender", "operator", "token". */
+  roles: string[];
+  /** Where in the batch it appears ("Multicall3 aggregate3 > approve", ...). */
+  calls: string[];
+  verdict: string | null;
+  action: "pass" | "hold" | "block";
+  /** true: denied because the answer is missing, failed or unfinished (not because of what it says). */
+  unverified: boolean;
+  reason: string;
+  gate?: RulesResult;
 }
 
 export interface GateResult {
@@ -206,6 +244,48 @@ class MemoProvider implements Provider {
   }
 }
 
+type InnerTarget = Pick<InnerRecord, "address" | "hint" | "roles" | "calls">;
+
+/** The distinct targets and spenders of the calls inside a known batch (readCalls), without `outer` (the call's own
+ * checked addresses). held: why they cannot be checked (the batch does not read, a call inside does not decode). */
+function innerPlanOf(data: string, to: string, chainId: number, need: bigint | number | null, forceExposure: boolean, outer: string[]): { held: string | null; addresses: InnerTarget[] } {
+  const reading = readCalls(data, { need, to, chainId });
+  if (!reading.batch) return { held: null, addresses: [] };
+  if (!reading.complete) return { held: reading.why, addresses: [] };
+  const skip = new Set(outer.map((a) => a.toLowerCase()));
+  const by = new Map<string, InnerTarget>();
+  const add = (address: string, role: string, hint: ActionHint, call: string) => {
+    const a = address.toLowerCase();
+    if (skip.has(a)) return;
+    const e = by.get(a) ?? { address: a, hint, roles: [], calls: [] };
+    if (hint === "exposure") e.hint = "exposure";
+    if (!e.roles.includes(role)) e.roles.push(role);
+    if (!e.calls.includes(call)) e.calls.push(call);
+    by.set(a, e);
+  };
+  for (const c of reading.calls) {
+    const hint: ActionHint = forceExposure ? "exposure" : c.action_hint;
+    const where = c.call ?? "call";
+    if (c.to) add(c.to, "to", hint, where);
+    let roles: Array<[string, string]>;
+    try {
+      roles = decodeRoles(c.data)[1];
+    } catch (e) {
+      return { held: `a call inside the batch does not decode (${where}): ${e instanceof Error ? e.message : String(e)}`, addresses: [] };
+    }
+    for (const [role, a] of roles) add(a, role, hint, where);
+  }
+  return { held: null, addresses: [...by.values()] };
+}
+
+/** The answer says the address has no contract code (an EIP-7702 delegated account has code: not this). */
+function noCodeAnswer(raw: unknown): boolean {
+  const t = isObj(raw) && isObj(raw.account) ? raw.account.type : undefined;
+  return typeof t === "string" && /^eoa(?:$|-or-empty)/.test(t);
+}
+
+const innerLine = (x: InnerRecord) => `${x.address} (${x.calls.join(", ")}): ${x.reason}`;
+
 export interface Gate {
   readonly options: Readonly<GateOptions>;
   check(view: OpView, method: string): Promise<GateResult>;
@@ -244,15 +324,18 @@ export function createGate(options: GateOptions): Gate {
             }),
       ];
   const failRule = (label: string, mode: Mode) => `${label}=${mode}${label === "onError" && mode === "allow" ? " (fail open)" : ""}`;
+  const needOf = (call: AccountCall, view: OpView): bigint | number | null => {
+    try {
+      return (opts.approvalNeed ? opts.approvalNeed(call, view) : null) ?? null;
+    } catch {
+      return null; // not given: an approval then counts as exposure
+    }
+  };
+  // gate/0.5: `to` and the chain id let the reader follow a Universal Router at its official deployment and a Safe
+  // delegatecall to the chain's official MultiSend; anywhere else such a call is exposure.
   const actionOf = (call: AccountCall, view: OpView): ActionInference => {
     if (opts.gateAction === "exposure") return { action_hint: "exposure", call: null, why: "gateAction is exposure" };
-    let need: bigint | number | null | undefined = null;
-    try {
-      need = opts.approvalNeed ? opts.approvalNeed(call, view) : null;
-    } catch {
-      need = null; // not given: an approval then counts as exposure
-    }
-    return inferAction(call.data, { need: need ?? null });
+    return inferAction(call.data, { need: needOf(call, view), to: call.to, chainId: view.chainId });
   };
 
   async function check(view: OpView, method: string): Promise<GateResult> {
@@ -281,6 +364,36 @@ export function createGate(options: GateOptions): Gate {
     const records: SendRecord[] = [];
     const unverified = (reason: string, over: Partial<SendRecord> = {}) =>
       base({ situation: "unverified", action: onError === "allow" ? "send" : "block", rule: failRule("onError", onError), reason, not_checked: NO_CHECK("no verdict for this part"), ...over });
+    const failClosed = (reason: string, over: Partial<SendRecord> = {}) =>
+      base({ situation: "unverified", action: "block", rule: "inner check fail closed", reason, not_checked: NO_CHECK("no verdict for the calls inside the batch"), ...over });
+    /** One address inside a batch, judged from its check: stop -> block; no answer -> hold (unverified, fail closed);
+     * caution -> the caution rule of `to` with this address's hint; a call target with no contract code -> pass. */
+    const innerJudge = (t: InnerTarget, d: Decision): InnerRecord => {
+      const verdicts = d.checks.map((c) => c.verdict);
+      const head = { ...t, verdict: verdicts.find((v) => v === "stop") ?? verdicts.find((v) => v === "caution") ?? verdicts.find((v) => v !== null) ?? null };
+      if (d.decision === "block") return { ...head, action: "block", unverified: false, reason: d.reason || "verdict stop" };
+      if (!d.checks.length) return { ...head, action: "hold", unverified: true, reason: d.reason || "no check ran" };
+      const missing = d.checks.filter((c) => c.outcome !== "allow" && !isCautionCheck(c));
+      if (missing.length) return { ...head, action: "hold", unverified: true, reason: missing.map((c) => c.reason).join("; ") };
+      let pass: RulesResult | undefined;
+      let passed = "";
+      for (const c of d.checks) {
+        if (c.outcome === "allow") continue;
+        if (t.roles.every((r) => r === "to") && noCodeAnswer(c.raw)) {
+          passed ||= "no contract code: a call target that is not a contract (as for `to`)";
+          continue;
+        }
+        if (strict || onCaution === "allow") {
+          if (onCaution === "block") return { ...head, action: "hold", unverified: false, reason: `caution (onCaution=block): ${c.reason}` };
+          passed ||= `caution passed (onCaution=allow): ${c.reason}`;
+          continue;
+        }
+        const g = evaluateGate(c.raw, { actionHint: t.hint });
+        if (g.action !== "pass") return { ...head, action: "hold", unverified: false, reason: `${g.reason} [action ${t.hint}]`, gate: g };
+        pass = pass ?? g;
+      }
+      return { ...head, action: "pass", unverified: false, reason: pass ? pass.reason : passed || d.reason || "no flags found", ...(pass ? { gate: pass } : {}) };
+    };
 
     // whole-operation facts first
     for (const p of view.problems) records.push(unverified(`not decoded: ${p}`, { not_checked: NO_CHECK("this part of the UserOperation could not be read") }));
@@ -339,7 +452,13 @@ export function createGate(options: GateOptions): Gate {
     }
 
     // per call: self-calls and plain transfers first, then the address budget, then the checks
-    type Job = { call: AccountCall; req: Record<string, unknown>; targets: Array<[string, string]>; callName: string | null };
+    type Job = {
+      call: AccountCall;
+      req: Record<string, unknown>;
+      targets: Array<[string, string]>;
+      callName: string | null;
+      plan: { held: string | null; addresses: InnerTarget[] };
+    };
     const jobs: Job[] = [];
     const codeCache = new Map<string, Promise<string | null | undefined>>();
     for (const call of view.calls) {
@@ -387,7 +506,9 @@ export function createGate(options: GateOptions): Gate {
           continue;
         }
       }
-      jobs.push({ call, req, targets: targets as Array<[string, string]>, callName });
+      const outer = targets.map(([, a]) => a);
+      const plan = innerPlanOf(call.data, call.to, chainId, needOf(call, view), opts.gateAction === "exposure", outer);
+      jobs.push({ call, req, targets: targets as Array<[string, string]>, callName, plan });
     }
 
     const distinct = new Set(jobs.flatMap((j) => j.targets.map(([, a]) => a.toLowerCase())));
@@ -396,9 +517,24 @@ export function createGate(options: GateOptions): Gate {
       return finish(records);
     }
 
-    const decisions = await Promise.all(jobs.map((j) => guard.check(j.req)));
+    // gate/0.5: the addresses inside the batches, at most MAX_INNER_ADDRESSES per UserOperation (more: denied)
+    const innerDistinct = new Set(jobs.flatMap((j) => j.plan.addresses.map((a) => a.address)));
+    if (innerDistinct.size > MAX_INNER_ADDRESSES) {
+      records.push(
+        failClosed(`batch too large to check: ${innerDistinct.size} distinct addresses inside the batches of one UserOperation; this gate checks at most ${MAX_INNER_ADDRESSES}`),
+      );
+      return finish(records);
+    }
+    // every check (each call's own addresses and the addresses inside) runs in parallel, inside one time budget; an
+    // address asked twice is asked once (MemoProvider)
+    const innerReq = (address: string) => ({ chain_id: chainId, from: view.sender, to: address, value: "0", data: "0x" });
+    const [decisions, innerDecisions] = await Promise.all([
+      Promise.all(jobs.map((j) => guard.check(j.req))),
+      Promise.all(jobs.map((j) => Promise.all(j.plan.addresses.map((a) => guard.check(innerReq(a.address)))))),
+    ]);
     jobs.forEach((j, i) => {
       const d: Decision = decisions[i];
+      const inner = j.plan.addresses.map((a, k) => innerJudge(a, innerDecisions[i][k]));
       const [, , cdProblem] = targetsOf(j.req);
       const record = base({
         to: j.call.to,
@@ -411,8 +547,14 @@ export function createGate(options: GateOptions): Gate {
         verdicts: d.checks.map((c) => ({ role: c.role, address: c.address, verdict: c.verdict, complete: c.complete, error: c.error })),
         psch: audit(d),
       });
+      const withInner = j.plan.held || inner.length ? { inner } : {};
       if (d.decision === "block") {
-        records.push({ ...record, situation: "stop", action: "block", rule: "stop" });
+        records.push({ ...record, ...withInner, situation: "stop", action: "block", rule: "stop" });
+        return;
+      }
+      const innerStops = inner.filter((x) => x.action === "block");
+      if (innerStops.length) {
+        records.push({ ...record, ...withInner, situation: "stop", action: "block", rule: "stop (inside the batch)", reason: `inside the batch: ${innerStops.map(innerLine).join("; ")}` });
         return;
       }
       const cautions = d.checks.filter(isCautionCheck);
@@ -423,11 +565,18 @@ export function createGate(options: GateOptions): Gate {
         for (const c of d.checks) if (c.outcome === "ask_human" && !isCautionCheck(c)) unverifiedReasons.push(c.reason);
         if (!d.checks.length && !cdProblem) unverifiedReasons.push(d.reason || "no check answered");
       }
-      if (d.decision === "allow" && !unverifiedReasons.length) {
-        records.push({ ...record, situation: "no_flags_found", action: "send", rule: "no_flags_found" });
+      // inside the batch: no answer, an error, a timeout or a partial answer denies (fail closed, whatever onError says)
+      const innerMissing = j.plan.held
+        ? [`calls inside the batch not checked: ${j.plan.held}`]
+        : inner.filter((x) => x.unverified).map((x) => `inside the batch: ${innerLine(x)}`);
+      const innerHeld = inner.filter((x) => x.action === "hold" && !x.unverified);
+      const innerCautionPassed = inner.some((x) => x.action === "pass" && x.verdict === "caution");
+      if (d.decision === "allow" && !unverifiedReasons.length && !innerMissing.length && !innerHeld.length && !innerCautionPassed) {
+        records.push({ ...record, ...withInner, situation: "no_flags_found", action: "send", rule: "no_flags_found" });
         return;
       }
       const steps: Array<{ mode: Mode; rule: string }> = [];
+      if (innerMissing.length) steps.push({ mode: "block", rule: "inner check fail closed" });
       if (unverifiedReasons.length) steps.push({ mode: onError, rule: failRule("onError", onError) });
       let gates: SendRecord["gate"];
       let gateAction: ActionInference | undefined;
@@ -445,11 +594,18 @@ export function createGate(options: GateOptions): Gate {
           if (held.length) notes.push(`${held.map((g) => `${g.address}: ${g.reason}`).join("; ")} [action ${hint}${gateAction.call ? ` (${gateAction.call})` : ""}]`);
         }
       }
-      const reasons = [...unverifiedReasons, ...cautions.map((c) => c.reason), ...notes];
+      if (innerHeld.length) {
+        steps.push({ mode: "block", rule: `${strict || onCaution === "allow" ? `onCaution=${onCaution}` : "gate=held"} (inside the batch)` });
+        notes.push(`inside the batch: ${innerHeld.map(innerLine).join("; ")}`);
+      } else if (innerCautionPassed) {
+        steps.push({ mode: "allow", rule: `${strict || onCaution === "allow" ? `onCaution=${onCaution}` : "gate=pass"} (inside the batch)` });
+      }
+      const reasons = [...innerMissing, ...unverifiedReasons, ...cautions.map((c) => c.reason), ...notes];
       const blocking = steps.find((s) => s.mode === "block");
       records.push({
         ...record,
-        situation: unverifiedReasons.length ? "unverified" : "caution",
+        ...withInner,
+        situation: innerMissing.length || unverifiedReasons.length ? "unverified" : "caution",
         reason: reasons.join("; ") || record.reason,
         action: blocking ? "block" : "send",
         rule: blocking ? blocking.rule : steps.map((s) => s.rule).join(" + "),
@@ -468,8 +624,9 @@ export function createGate(options: GateOptions): Gate {
       reason = `SafeToCall gate: ${first ? `${first.situation} (${first.rule}): ${first.reason}` : "nothing was decided"}`;
     } else {
       const checked = records.filter((r) => r.situation === "no_flags_found").length;
-      const gated = records.filter((r) => r.situation === "caution" && r.gate);
-      const passedOther = records.filter((r) => r.situation !== "no_flags_found" && !(r.situation === "caution" && r.gate));
+      const isGated = (r: SendRecord) => r.situation === "caution" && /\bgate=pass\b/.test(r.rule);
+      const gated = records.filter(isGated);
+      const passedOther = records.filter((r) => r.situation !== "no_flags_found" && !isGated(r));
       reason =
         `SafeToCall gate: no flags found on ${checked} checked call(s)` +
         (gated.length

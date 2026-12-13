@@ -36,6 +36,27 @@ An exact approval counts as oneshot: pass `approvalNeed` (Privy: `approval_need`
 needs. The rules read the caution texts, which come with an API key; without a key every caution is denied as before.
 `STC_STRICT=true` (Privy: `strict=True`) keeps the 0.1.0 rule: every caution denies.
 
+**Calls inside a batch (0.5).** When a call is a batch the rules read (Multicall3, `multicall`, an account `execute`,
+a Safe transaction that delegatecalls the chain's official MultiSend, a Universal Router at an official deployment),
+every distinct target and spender of the calls inside is asked the same check as the call's own target, in parallel
+and inside the same time budget:
+
+- a `stop` inside denies, whatever the settings;
+- no answer inside (timeout, rate limit, error, unfinished, no verdict) denies, whatever `STC_ON_ERROR` says
+  (fail closed);
+- a `caution` inside follows the caution rule above, with the action of the calls it appears in;
+- more than 8 distinct addresses inside the batches of one operation, a batch that does not read, or a call inside
+  that does not decode: denied before any check is asked.
+
+Extra checks: each distinct address inside a batch is one more check (an address already asked for the same
+operation is not asked again). A Multicall3 batch of an approve and a swap adds 2 or 3; at most 8 are added per
+operation. An operation at both limits (8 addresses of its own calls, 8 inside) uses 16 checks: 16 of the free key's
+100 a day when the answers are cached, up to 40 when they are fresh (a fresh answer counts 2.5).
+
+**Universal Router (0.5).** Its commands are read when the call goes to an official deployment on the call's chain
+(the addresses of Uniswap's published SDK list, pinned with their source in `_shared/src/gatemode.ts`). At any other
+address the call counts as exposure and the address is checked as a contract; its commands are not read.
+
 The rules are the SafeToCall pre-send check (`psch/0.1`; its core is copied byte for byte into each TypeScript
 recipe; the shared gate and the Privy guard both pass its 28 conformance vectors) and the record is the one the SafeToCall send wrappers write
 (`safetocall-send/0.1`).

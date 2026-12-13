@@ -89,15 +89,18 @@ Same rules and account formats as the Alchemy recipe (`../alchemy/README.md`): `
 
 Checked: each call's target inside the UserOperation (SimpleAccount, LightAccount, Coinbase Smart Wallet, Modular
 Account, Kernel v2 / v3, ERC-7579 accounts such as Nexus, the Safe{Wallet} 4337 module, Biconomy v2); the spender /
-operator / token inside approvals and Permit2.
+operator / token inside approvals and Permit2; every distinct target and spender inside a batch the rules read (0.5;
+see the main README).
 
 Not checked: logic bugs and the rest of each answer's `not_checked` (this is not an audit); the recipient of a
-transfer; contracts deeper in the call; the factory on deployment; EIP-7702 delegates; account self-calls; phishing
+transfer; contracts a target calls on its own, and batch formats the rules do not read (counted as exposure); the
+factory on deployment; EIP-7702 delegates; account self-calls; phishing
 sites and stolen keys; anything when no verdict came back (then the default denies).
 
 ## Limits
 
 - Free key: 100 checks a day (cached answer 1, fresh 2.5), 10 calls a minute; past that the webhook denies (default).
+  Each distinct address inside a batch is one more check, at most 8 per UserOperation (more denies).
 - A contract nobody asked about recently can take up to ~25 s; within `STC_TIMEOUT_MS` the webhook denies and the
   check keeps running, so a retry a few seconds later usually meets the finished answer.
 - Not verified here: a request signed by Pimlico itself. The signature code is tested against the svix example from

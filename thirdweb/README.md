@@ -95,15 +95,18 @@ Same rules as the other recipes: `psch/0.1` core (byte-for-byte copy in `src/saf
 ## What is checked / not checked
 
 Checked: each call's target; the spender / operator / token inside `approve`, `increaseAllowance`, `permit` (ERC-2612,
-DAI), `setApprovalForAll` and Permit2. SafeToCall receives the chain id and the address, nothing else.
+DAI), `setApprovalForAll` and Permit2; every distinct target and spender inside a batch the rules read (0.5; see
+the main README). SafeToCall receives the chain id and the address, nothing else.
 
 Not checked: logic bugs and the rest of each answer's `not_checked` (this is not an audit); the recipient of a
-transfer; contracts deeper in the call; account self-calls; phishing sites and stolen keys; anything when no
+transfer; contracts a target calls on its own, and batch formats the rules do not read (counted as exposure);
+account self-calls; phishing sites and stolen keys; anything when no
 verdict came back (then the default denies).
 
 ## Limits
 
 - Free key: 100 checks a day (cached answer 1, fresh 2.5), 10 calls a minute; past that the verifier denies (default).
+  Each distinct address inside a batch is one more check, at most 8 per UserOperation (more denies).
 - A contract nobody asked about recently can take up to ~25 s; within `STC_TIMEOUT_MS` the verifier denies and the
   check keeps running, so a retry a few seconds later usually meets the finished answer.
 - Not verified here: a real thirdweb verifier call (tests use the documented body shape), when thirdweb leaves out

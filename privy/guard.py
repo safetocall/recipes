@@ -23,6 +23,17 @@ Permit2 approve+permit calldata.
   error / timeout / rate limit / no verdict / no not_checked /
   check not finished in time  -> refuse ("fail closed")
 
+Calls inside a batch (gate/0.5): when the calldata is a batch the gate rules
+read (Multicall3, multicall, Safe execTransaction / MultiSend at the chain's
+official MultiSend, an account execute, a Universal Router at its official
+deployment), every distinct target and spender of the calls inside is asked
+the same check, in parallel with the addresses above and inside the same time
+budget (policy.max_wait_s). A stop inside refuses; no answer, an error, a
+timeout or a partial answer inside refuses (fail closed); a caution inside
+follows the caution rule above, with the action of the calls it appears in.
+More than MAX_INNER_ADDRESSES (8) distinct addresses inside, a batch that does
+not read, or a call inside that does not decode: refuse before any check.
+
 The gate rules read the caution texts (verdict_signals). With an API key the
 MCP call returns the full answer; without one the free answer lists no texts,
 and every caution is refused as before.
@@ -60,6 +71,8 @@ import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 
 import requests
@@ -77,6 +90,7 @@ API_KEY_RE = re.compile(r"^stc_(live|test|free)_[A-Za-z0-9_-]{43,86}$")
 VERDICTS = {"no_flags_found", "caution", "stop"}
 ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 RPC_URL_RE = re.compile(r"^https://api\.privy\.io/v1/wallets/[A-Za-z0-9]+/rpc$")
+MAX_INNER_ADDRESSES = 8                          # most distinct addresses inside a batch (gate/0.5); more = refuse
 
 
 @dataclass
@@ -124,6 +138,10 @@ class Decision:
     # Gate rules only: the rules' result per caution answer, and the action used.
     gate: list = field(default_factory=list)
     gate_action: dict | None = None
+    # gate/0.5: one entry per distinct address inside a batch the request makes:
+    #   {"address", "hint", "roles", "calls", "verdict", "action" (pass | hold | block), "unverified", "reason",
+    #    "gate" (the gate rules' result for a caution, when they ran)}
+    inner: list = field(default_factory=list)
 
 
 class SafeToCallAnswer(dict):
@@ -162,6 +180,7 @@ def decision_record(decision: "Decision") -> dict:
                   "action_hint": g.get("action_hint"), "reason": g["reason"],
                   "trigger_codes": [t["code"] for t in g.get("triggers") or []]} for g in d.gate],
         "answers": [dict(x) for x in d.answers],
+        "inner": [dict(x) for x in d.inner],
     }
 
 
@@ -222,6 +241,85 @@ def addresses_to_check(tx: dict):
     for role, a in extra:
         out.append((role, a))
     return out, f"decoded {name}: " + ", ".join(f"{r}={a}" for r, a in extra)
+
+
+def _approval_roles(data):
+    """[(role, address)] of one approval call (APPROVAL_CALLS); [] for any other call. Raises ValueError when calldata
+    with a known approval selector does not decode."""
+    data = data.lower() if isinstance(data, str) else "0x"
+    sel = data[2:10]
+    if sel not in APPROVAL_CALLS:
+        return []
+    name, types, extract = APPROVAL_CALLS[sel]
+    try:
+        return list(extract(abi_decode(types, bytes.fromhex(data[10:]))))
+    except Exception as e:
+        raise ValueError(f"{name} calldata did not decode: {e}") from e
+
+
+def _need_of(tx, policy):
+    try:
+        return policy.approval_need(tx) if callable(policy.approval_need) else None
+    except Exception:  # noqa: BLE001 - not given: an approval then counts as exposure
+        return None
+
+
+def _chain_of(tx):
+    try:
+        return int(tx.get("chain_id"))
+    except (TypeError, ValueError):
+        return None
+
+
+def inner_plan(tx: dict, policy: GuardPolicy, outer=()):
+    """gate/0.5: the distinct targets and spenders of the calls inside a batch the gate rules read
+    (gate_rules.read_calls), without the addresses in `outer` (already checked) -> (held, [{address, hint, roles,
+    calls}]). held = why the calls inside cannot be checked (the guard then refuses), or None. Never raises."""
+    reading = gate_rules.read_calls(tx.get("data") or "0x", need=_need_of(tx, policy), to=tx.get("to"),
+                                    chain_id=_chain_of(tx))
+    if not reading["batch"]:
+        return None, []
+    if not reading["complete"]:
+        return reading["why"], []
+    skip = {a.lower() for a in outer if isinstance(a, str)}
+    force = policy.gate_action == gate_rules.EXPOSURE
+    by = {}
+
+    def add(address, role, hint, where):
+        a = address.lower()
+        if a in skip:
+            return
+        e = by.setdefault(a, {"address": a, "hint": hint, "roles": [], "calls": []})
+        if hint == gate_rules.EXPOSURE:
+            e["hint"] = gate_rules.EXPOSURE
+        if role not in e["roles"]:
+            e["roles"].append(role)
+        if where not in e["calls"]:
+            e["calls"].append(where)
+
+    for c in reading["calls"]:
+        hint = gate_rules.EXPOSURE if force else c["action_hint"]
+        where = c.get("call") or "call"
+        if c.get("to"):
+            add(c["to"], "to", hint, where)
+        try:
+            roles = _approval_roles(c.get("data"))
+        except ValueError as e:
+            return f"a call inside the batch does not decode ({where}): {e}", []
+        for role, a in roles:
+            add(a, role, hint, where)
+    return None, list(by.values())
+
+
+def _no_code(ans) -> bool:
+    """The answer says the address has no contract code (an EIP-7702 delegated account has code: not this)."""
+    acc = ans.get("account") if isinstance(ans, dict) else None
+    t = acc.get("type") if isinstance(acc, dict) else None
+    return isinstance(t, str) and re.match(r"^eoa(?:$|-or-empty)", t) is not None
+
+
+def _inner_line(x):
+    return f"{x['address']} ({', '.join(x['calls'])}): {x['reason']}"
 
 
 # ---------------------------------------------------------------- SafeToCall
@@ -294,6 +392,7 @@ def precheck(chain_id: int, tx_or_addresses, policy: GuardPolicy):
     Returns {address: (verdict or error text, ms, calls)}."""
     if isinstance(tx_or_addresses, dict):
         addrs = [a for _, a in addresses_to_check(tx_or_addresses)[0]]
+        addrs += [x["address"] for x in inner_plan(tx_or_addresses, policy, addrs)[1]]
     else:
         addrs = list(tx_or_addresses)
     out = {}
@@ -311,11 +410,10 @@ def gate_action_of(tx: dict, policy: GuardPolicy) -> dict:
     """The action hint for the gate rules: the stricter of policy.gate_action and the calldata."""
     if policy.gate_action == gate_rules.EXPOSURE:
         return {"action_hint": gate_rules.EXPOSURE, "call": None, "why": "gate_action is exposure"}
-    try:
-        need = policy.approval_need(tx) if callable(policy.approval_need) else None
-    except Exception:  # noqa: BLE001 - not given: an approval then counts as exposure
-        need = None
-    return gate_rules.infer_action(tx.get("data") or "0x", need=need)
+    # gate/0.5: `to` and the chain id let the rules read a Universal Router at its official deployment and a Safe
+    # delegatecall to the chain's official MultiSend; anywhere else such a call is exposure
+    return gate_rules.infer_action(tx.get("data") or "0x", need=_need_of(tx, policy), to=tx.get("to"),
+                                   chain_id=_chain_of(tx))
 
 
 def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
@@ -356,6 +454,26 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
         d.reason = "refused: calldata not decoded and refuse_unknown_calldata=True"
         return d
 
+    # 1b. gate/0.5: the addresses inside a batch; refused before any check when they cannot be checked
+    held, inner = inner_plan(tx, policy, [a for _, a in targets])
+    if held is None and len(inner) > MAX_INNER_ADDRESSES:
+        held = f"batch too large to check ({len(inner)} distinct addresses; at most {MAX_INNER_ADDRESSES})"
+    if held is not None:
+        d.rule = "inner check fail closed"
+        d.reason = f"refused (fail closed): calls inside the batch not checked: {held}"
+        return d
+    # they are asked in parallel with the addresses below, inside the same time budget
+    deadline = time.monotonic() + policy.max_wait_s + 0.25
+    pool = ThreadPoolExecutor(max_workers=len(inner)) if inner else None
+    futures = [pool.submit(checker, chain_id, x["address"], policy) for x in inner] if pool else []
+
+    def end(decision):
+        """Leave no check running after a refusal (each one ends by the time budget)."""
+        if pool:
+            wait_futures(futures, timeout=max(0.0, deadline - time.monotonic()))
+            pool.shutdown(wait=False, cancel_futures=True)
+        return decision
+
     # 2. Ask SafeToCall about every address in the signed body.
     rank = {"no_flags_found": 0, "caution": 1, "stop": 2}
     worst = "no_flags_found"
@@ -370,12 +488,12 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
             ans, ms, calls = checker(chain_id, addr, policy)
         except CheckNotFinished as e:
             d.reason = f"refused (fail closed): {role} {e}"
-            return d
+            return end(d)
         except Exception as e:  # network error, timeout, bad JSON, MCP error
             msg = f"{type(e).__name__}: {e}"
             d.reason = f"refused (fail closed): {role} check failed: " + (
                 msg if len(msg) < 120 else msg[:117] + "...")
-            return d
+            return end(d)
         d.safetocall_ms += ms
         d.safetocall_calls += calls
         raw = getattr(ans, "raw", None)
@@ -392,10 +510,10 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
             err = ans.get("error") if isinstance(ans, dict) else None
             d.reason = (f"refused (fail closed): {role} answer has no verdict"
                         + (f" (SafeToCall said: {err})" if err else f" (got {verdict!r})"))
-            return d
+            return end(d)
         if not isinstance(not_checked, list) or not not_checked:
             d.reason = f"refused (fail closed): {role} answer has no not_checked list"
-            return d
+            return end(d)
         seen[key] = verdict
         d.checked.append((role, addr, verdict, ms, calls))
         d.not_checked_count += len(not_checked)
@@ -407,8 +525,68 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
         if verdict == "stop":
             d.verdict = "stop"
             d.reason = f"refused: {role} {addr} verdict stop ({ans.get('reason')})"
-            return d
+            return end(d)
     d.verdict = worst
+
+    # 2b. gate/0.5: the answers for the addresses inside the batch (a stop refuses; no answer refuses, fail closed)
+    inner_cautions = []
+    if pool:
+        done, _ = wait_futures(futures, timeout=max(0.0, deadline - time.monotonic()))
+        pool.shutdown(wait=False, cancel_futures=True)
+        for x, fut in zip(inner, futures):
+            rec = {**x, "verdict": None, "action": "hold", "unverified": True, "reason": ""}
+            d.inner.append(rec)
+            if fut not in done:
+                rec["reason"] = f"no answer within the time budget ({policy.max_wait_s:g} s)"
+                continue
+            try:
+                ans, ms, calls = fut.result()
+            except Exception as e:  # noqa: BLE001 - CheckNotFinished, network error, timeout, bad JSON, MCP error
+                msg = f"{type(e).__name__}: {e}"
+                rec["reason"] = "check failed: " + (msg if len(msg) < 120 else msg[:117] + "...")
+                continue
+            d.safetocall_ms += ms
+            d.safetocall_calls += calls
+            raw = getattr(ans, "raw", None)
+            if raw is None:
+                try:
+                    raw = json.dumps(ans)
+                except (TypeError, ValueError):
+                    raw = repr(ans)
+            d.answers.append({"chain_id": chain_id, "address": x["address"], "answer": raw,
+                              "checked_at": _utc_now_iso()})
+            verdict = ans.get("verdict") if isinstance(ans, dict) else None
+            not_checked = ans.get("not_checked") if isinstance(ans, dict) else None
+            if verdict not in VERDICTS:
+                rec["reason"] = f"answer has no verdict (got {verdict!r})"
+                continue
+            rec["verdict"] = verdict
+            if not isinstance(not_checked, list) or not not_checked:
+                rec["reason"] = "answer has no not_checked list"
+                continue
+            d.not_checked_count += len(not_checked)
+            rec["unverified"] = False
+            if verdict == "stop":
+                rec["action"], rec["reason"] = "block", f"verdict stop ({ans.get('reason')})"
+            elif verdict == "caution" and all(r == "to" for r in x["roles"]) and _no_code(ans):
+                rec["action"], rec["reason"] = "pass", "no contract code: a call target that is not a contract"
+            elif verdict == "caution":
+                rec["reason"] = f"caution: {ans.get('reason')}"
+                inner_cautions.append((rec, ans))
+            else:
+                rec["action"], rec["reason"] = "pass", "no flags found"
+        stops = [r for r in d.inner if r["action"] == "block"]
+        missing = [r for r in d.inner if r["unverified"]]
+        if stops:
+            d.verdict, d.rule = "stop", "stop (inside the batch)"
+            d.reason = ("refused: verdict stop inside the batch: " + "; ".join(map(_inner_line, stops)))[:600]
+            return d
+        if missing:
+            d.rule = "inner check fail closed"
+            d.reason = ("refused (fail closed): inside the batch: " + "; ".join(map(_inner_line, missing)))[:600]
+            return d
+        if inner_cautions:
+            d.verdict = "caution"                 # worst over every address; step 3 below reads the outer ones
 
     # 3. Policy.
     if worst == "caution":
@@ -434,11 +612,45 @@ def review_and_cosign(request: dict, guard_key, policy: GuardPolicy,
             d.rule = f"gate=pass ({hint})"
             d.notes.append(f"caution passed the gate rules (action {act}): no trap, change risk or material gap")
 
+    # 3b. gate/0.5: a caution inside the batch follows the same rule, with the action of the calls it appears in
+    if inner_cautions:
+        if policy.sign_on_caution:
+            for rec, _ans in inner_cautions:
+                rec["action"] = "pass"
+            d.rule = d.rule or "sign_on_caution=True"
+            d.notes.append("caution inside the batch logged above; signing per policy sign_on_caution=True")
+        elif policy.strict:
+            for rec, _ans in inner_cautions:
+                rec["reason"] = f"{rec['reason']} (sign_on_caution=False)"
+            d.rule = "sign_on_caution=False"
+            d.reason = ("refused: verdict caution inside the batch and sign_on_caution=False: "
+                        + "; ".join(_inner_line(r) for r, _a in inner_cautions))[:600]
+            return d
+        else:
+            held_inner = []
+            for rec, ans in inner_cautions:
+                g = gate_rules.evaluate(dict(ans), action_hint=rec["hint"])
+                rec["gate"] = {"action": g["action"], "action_hint": g.get("action_hint"), "reason": g["reason"],
+                               "trigger_codes": [t["code"] for t in g.get("triggers") or []]}
+                rec["reason"] = f"{g['reason']} [action {rec['hint']}]"
+                if g["action"] == "pass":
+                    rec["action"] = "pass"
+                else:
+                    held_inner.append(rec)
+            if held_inner:
+                d.rule = "gate=held (inside the batch)"
+                d.reason = ("refused: caution held by the gate rules inside the batch: "
+                            + "; ".join(map(_inner_line, held_inner)))[:600]
+                return d
+            d.rule = f"{d.rule} + gate=pass (inside the batch)" if d.rule else "gate=pass (inside the batch)"
+            d.notes.append("caution inside the batch passed the gate rules: no trap, change risk or material gap")
+
     # 4. Co-sign the exact request.
     payload = build_payload(request["method"], request["url"], request["body"], request["headers"])
     d.signature = sign_payload(payload, guard_key)
     d.sign = True
-    d.reason = f"signed: worst verdict {worst} over {len(seen)} address(es)" + (f"; {d.rule}" if d.rule else "")
+    d.reason = (f"signed: worst verdict {d.verdict} over {len(seen)} address(es)"
+                + (f" and {len(d.inner)} inside the batch" if d.inner else "") + (f"; {d.rule}" if d.rule else ""))
     return d
 
 
@@ -464,7 +676,9 @@ def send_record(decision: "Decision", request: dict | None = None) -> dict:
         situation = "caution" if d.verdict == "caution" else "no_flags_found"
         rule = (d.rule or "sign_on_caution=True") if d.verdict == "caution" else "no_flags_found"
     elif d.verdict == "stop":
-        situation, rule = "stop", "stop"
+        situation, rule = "stop", d.rule or "stop"
+    elif d.reason.startswith("refused (fail closed)"):
+        situation, rule = "unverified", d.rule or "fail closed"
     elif d.verdict == "caution" or d.reason.startswith("refused: verdict caution"):
         situation, rule = "caution", d.rule or "sign_on_caution=False"
     else:
@@ -507,5 +721,6 @@ def send_record(decision: "Decision", request: dict | None = None) -> dict:
                       "action_hint": g.get("action_hint"), "reason": g["reason"],
                       "trigger_codes": [t["code"] for t in g.get("triggers") or []]} for g in d.gate],
             "gate_action": d.gate_action} if d.gate else {}),
+        **({"inner": [dict(x) for x in d.inner]} if d.inner else {}),
         "answers": [dict(x) for x in d.answers],
     }
